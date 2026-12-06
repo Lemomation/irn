@@ -3258,6 +3258,34 @@ SCHEMA = [
                 docs_anchor="api-reasoning-effort",
             ),
             SettingField(
+                key="enable_token_counter",
+                label="Enable Token Counter",
+                type=SettingType.BOOLEAN,
+                default=True,
+                tooltip=(
+                    "Attach OpenAI-compatible token usage counts (`prompt_tokens`, "
+                    "`completion_tokens`, `total_tokens`) to API responses so clients "
+                    "can display usage and tok/s. Uses provider-reported counts when "
+                    "available (such as Google AI Studio) and falls back to local "
+                    "estimation for other providers."
+                ),
+                front_tooltip=(
+                    "Report token usage on API responses (estimated counts may be inaccurate)."
+                ),
+            ),
+            SettingField(
+                key="token_counter_warning",
+                label="Token counts may be inaccurate",
+                type=SettingType.HINT,
+                default=(
+                    "When a provider does not report token usage directly, IntenseRP uses a "
+                    "lightweight local estimate that can differ from exact model tokenizers. "
+                    "Disable this toggle if you prefer zero fallback estimates."
+                ),
+                tooltip=None,
+                hint_variant="warn",
+            ),
+            SettingField(
                 key="use_api_keys",
                 label="Require API Keys",
                 type=SettingType.BOOLEAN,
@@ -3332,6 +3360,7 @@ SETTINGS_SECTIONS = [
             "server_dry_run",
             "server_model_ids",
             "server_request_controls",
+            "server_token_counter",
             "server_security",
         ],
     ),
@@ -3453,6 +3482,14 @@ SETTINGS_CARDS = {
         field_refs=[
             ("network_settings", "accept_reasoning_effort"),
             ("network_settings", "accept_reasoning_effort_providers"),
+        ],
+    ),
+    "server_token_counter": SettingCard(
+        key="server_token_counter",
+        title="Token Counter",
+        field_refs=[
+            ("network_settings", "enable_token_counter"),
+            ("network_settings", "token_counter_warning"),
         ],
     ),
     "server_security": SettingCard(

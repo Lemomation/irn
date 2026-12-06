@@ -15,7 +15,11 @@ from typing import List, Optional, Dict, Any, Callable, Literal, Union
 from drivers.base_driver import BaseDriver, RequestCancelled
 from drivers.parallel_manager import ParallelDriversManager
 from drivers.providers import DriverProvider, is_provider_locked, provider_lock_reason
-from drivers.shared_utils import format_request_messages
+from drivers.shared_utils import (
+    estimate_openai_usage,
+    format_request_messages,
+    make_openai_usage_sse,
+)
 from remote_control import RemoteControlActions, RemoteControlWeb
 from utils.ip_utils import is_ip_address_allowed
 from utils.logger import Logger
@@ -375,6 +379,23 @@ def _make_text_completion_sse_chunk(parsed: dict, *, default_model: str) -> str 
 
     choices = parsed.get("choices")
     if not isinstance(choices, list) or not choices:
+        if isinstance(parsed.get("usage"), dict):
+            created = parsed.get("created")
+            try:
+                created = int(created or 0)
+            except Exception:
+                created = 0
+            if created <= 0:
+                created = int(time.time())
+            usage_chunk = {
+                "id": "cmpl-custom",
+                "object": "text_completion",
+                "created": created,
+                "model": str(parsed.get("model") or default_model or ""),
+                "choices": [],
+                "usage": parsed["usage"],
+            }
+            return f"data: {json.dumps(usage_chunk)}\n\n"
         return None
 
     choice0 = choices[0] if isinstance(choices[0], dict) else {}
@@ -1197,6 +1218,20 @@ class API:
 
         try:
             value = cfg.get_setting("network_settings", "accept_reasoning_effort")
+        except Exception:
+            return True
+
+        if value is None:
+            return True
+        return bool(value)
+
+    def _token_counter_enabled(self) -> bool:
+        cfg = getattr(self.driver, "config_manager", None)
+        if cfg is None:
+            return True
+
+        try:
+            value = cfg.get_setting("network_settings", "enable_token_counter")
         except Exception:
             return True
 
@@ -2379,13 +2414,56 @@ class API:
                 meaningful_seen = False
                 buffered: list[str] = []
                 early_error_message: str | None = None
+                driver_usage_seen = False
+                emitted_content_parts: list[str] = []
+                emitted_reasoning_parts: list[str] = []
+                driver_message: Any = (
+                    request.messages
+                    if request_type == "chat"
+                    else _normalize_text_completion_prompt(request.prompt)
+                )
+
+                def _record_forwarded_chunk(chunk_str: str) -> None:
+                    nonlocal driver_usage_seen
+                    parsed = _parse_sse_json(chunk_str)
+                    if not isinstance(parsed, dict):
+                        return
+                    usage = parsed.get("usage")
+                    if isinstance(usage, dict):
+                        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                            try:
+                                if int(usage.get(key) or 0) > 0:
+                                    driver_usage_seen = True
+                                    break
+                            except Exception:
+                                continue
+                    choices = parsed.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        return
+                    choice0 = choices[0] if isinstance(choices[0], dict) else {}
+                    delta = choice0.get("delta") if isinstance(choice0, dict) else {}
+                    if not isinstance(delta, dict):
+                        return
+                    content = delta.get("content")
+                    if isinstance(content, str) and content:
+                        emitted_content_parts.append(content)
+                    reasoning = delta.get("reasoning_content")
+                    if isinstance(reasoning, str) and reasoning:
+                        emitted_reasoning_parts.append(reasoning)
+                    delta_tcs = delta.get("tool_calls")
+                    if isinstance(delta_tcs, list) and delta_tcs:
+                        try:
+                            emitted_content_parts.append(json.dumps(delta_tcs, ensure_ascii=False))
+                        except Exception:
+                            emitted_content_parts.append(str(delta_tcs))
+
+                async def _forward_chunk(chunk_str: str) -> None:
+                    nonlocal forwarded_any
+                    _record_forwarded_chunk(chunk_str)
+                    await response_queue.put(chunk_str)
+                    forwarded_any = True
 
                 try:
-                    driver_message = (
-                        request.messages
-                        if request_type == "chat"
-                        else _normalize_text_completion_prompt(request.prompt)
-                    )
                     driver_gen = driver.generate_response(
                         message=driver_message,
                         model=driver_model,
@@ -2415,13 +2493,11 @@ class API:
                             if parsed and _payload_has_meaningful_content(parsed):
                                 meaningful_seen = True
                                 for buffered_chunk in buffered:
-                                    await response_queue.put(buffered_chunk)
-                                    forwarded_any = True
+                                    await _forward_chunk(buffered_chunk)
                                 buffered.clear()
 
                         if meaningful_seen:
-                            await response_queue.put(client_chunk)
-                            forwarded_any = True
+                            await _forward_chunk(client_chunk)
                         else:
                             buffered.append(client_chunk)
                 except Exception as e:
@@ -2445,6 +2521,27 @@ class API:
 
                 # If we saw meaningful content, keep the existing behavior
                 if meaningful_seen:
+                    stream_options = getattr(request, "stream_options", None)
+                    include_usage_allowed = not (
+                        isinstance(stream_options, dict)
+                        and stream_options.get("include_usage") is False
+                    )
+                    if (
+                        include_usage_allowed
+                        and self._token_counter_enabled()
+                        and (not driver_usage_seen)
+                    ):
+                        fallback_usage = estimate_openai_usage(
+                            driver_message,
+                            completion_text="".join(emitted_content_parts),
+                            reasoning_text="".join(emitted_reasoning_parts),
+                        )
+                        await response_queue.put(
+                            make_openai_usage_sse(
+                                request_model or driver_model or "custom-model",
+                                fallback_usage,
+                            )
+                        )
                     break
 
                 # No meaningful chunks were produced

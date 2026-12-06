@@ -41,6 +41,13 @@ _CLEAN_REGEN_MULTI_SLOT_MAX_ITEMS = 7
 _MACRO_PATTERN = re.compile(r"\[\[\s*([a-zA-Z0-9_-]+)\s*\]\]")
 _IR2_PATTERN = re.compile(r"\[\[IR2u\]\](.*?)\[\[/IR2u\]\]-\[\[IR2a\]\](.*?)\[\[/IR2a\]\]")
 _CLASSIC_PATTERN = re.compile(r'DATA1: "(.*?)"\s*DATA2: "(.*?)"')
+_TOKEN_ESTIMATE_PATTERN = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]"
+    r"|[A-Za-z]+(?:['’][A-Za-z]+)?"
+    r"|[0-9]+"
+    r"|[^\s\w]+"
+    r"|\s+"
+)
 
 
 def make_openai_delta_sse(
@@ -90,6 +97,99 @@ def make_openai_usage_sse(
         "usage": usage,
     }
     return f"data: {json.dumps(openai_chunk)}\n\n"
+
+
+def estimate_text_tokens(text: str) -> int:
+    """Estimate BPE-style token count from text without external tokenizer packages."""
+    if not text:
+        return 0
+
+    tokens = 0
+    for match in _TOKEN_ESTIMATE_PATTERN.finditer(text):
+        piece = match.group(0)
+        first = piece[0]
+        if first.isspace():
+            if len(piece) > 1:
+                tokens += (len(piece) + 3) // 4
+            continue
+        if ("\u3040" <= first <= "\u9fff") or ("\uac00" <= first <= "\ud7af"):
+            tokens += 1
+        elif first.isalpha():
+            tokens += 1 if len(piece) <= 5 else (len(piece) + 3) // 4
+        elif first.isdigit():
+            tokens += (len(piece) + 2) // 3
+        else:
+            tokens += (len(piece) + 1) // 2
+
+    return max(1, tokens)
+
+
+def _extract_content_text_for_tokens(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text_val = item.get("text")
+                if isinstance(text_val, str):
+                    parts.append(text_val)
+        return "\n".join(parts)
+    if content is None:
+        return ""
+    return str(content)
+
+
+def estimate_openai_usage(
+    messages_or_prompt: Any,
+    *,
+    completion_text: str = "",
+    reasoning_text: str = "",
+) -> dict[str, Any]:
+    """Estimate OpenAI-compatible prompt, completion, and total token counts."""
+    prompt_tokens = 0
+    if isinstance(messages_or_prompt, str):
+        prompt_tokens = estimate_text_tokens(messages_or_prompt)
+    elif isinstance(messages_or_prompt, list):
+        for msg in messages_or_prompt:
+            prompt_tokens += 4  # Approximate per-message framing overhead
+            role = str(_get_message_field(msg, "role", "") or "")
+            name = str(_get_message_field(msg, "name", "") or "")
+            content_text = _extract_content_text_for_tokens(_get_message_field(msg, "content"))
+            tool_calls = _get_message_field(msg, "tool_calls")
+            tool_call_id = str(_get_message_field(msg, "tool_call_id", "") or "")
+
+            if role:
+                prompt_tokens += estimate_text_tokens(role)
+            if name:
+                prompt_tokens += estimate_text_tokens(name)
+            if content_text:
+                prompt_tokens += estimate_text_tokens(content_text)
+            if tool_call_id:
+                prompt_tokens += estimate_text_tokens(tool_call_id)
+            if tool_calls:
+                try:
+                    prompt_tokens += estimate_text_tokens(
+                        json.dumps(tool_calls, ensure_ascii=False)
+                    )
+                except Exception:
+                    prompt_tokens += estimate_text_tokens(str(tool_calls))
+
+    visible_tokens = estimate_text_tokens(completion_text) if completion_text else 0
+    reasoning_tokens = estimate_text_tokens(reasoning_text) if reasoning_text else 0
+    completion_tokens = visible_tokens + reasoning_tokens
+    total_tokens = prompt_tokens + completion_tokens
+
+    usage: dict[str, Any] = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+    }
+    if reasoning_tokens > 0:
+        usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+    return usage
 
 
 def compute_missing_suffix(emitted: str, candidate: str) -> str:

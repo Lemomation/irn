@@ -25,6 +25,7 @@ from drivers.shared_utils import (
     extract_macro_overrides,
     format_request_messages,
     make_openai_delta_sse,
+    make_openai_usage_sse,
     resolve_rendered_injection,
     split_leading_system_messages,
     strip_macros_from_messages,
@@ -5403,6 +5404,81 @@ class AIStudioDriver(BaseDriver):
             "model_base_id": str(settings.get("model_base_id") or ""),
         }
 
+    def _token_counter_enabled(self) -> bool:
+        cfg = getattr(self, "config_manager", None)
+        if cfg is None:
+            return True
+        try:
+            value = cfg.get_setting("network_settings", "enable_token_counter")
+        except Exception:
+            return True
+        return True if value is None else bool(value)
+
+    @staticmethod
+    def _coerce_usage_int(value: Any) -> int | None:
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped and (stripped.isdigit() or (stripped[0] in "+-" and stripped[1:].isdigit())):
+                try:
+                    return int(stripped)
+                except Exception:
+                    return None
+        return None
+
+    @classmethod
+    def _extract_usage_from_stream_event(cls, event: Any) -> dict[str, Any] | None:
+        """Extract OpenAI-compatible usage counts from AI Studio's GenerateContent chunk[2]."""
+        if not isinstance(event, list) or len(event) <= 2 or not isinstance(event[2], list):
+            return None
+
+        raw_usage = event[2]
+        prompt_tokens = cls._coerce_usage_int(raw_usage[0]) if len(raw_usage) > 0 else None
+        visible_completion = cls._coerce_usage_int(raw_usage[1]) if len(raw_usage) > 1 else None
+        total_tokens = cls._coerce_usage_int(raw_usage[2]) if len(raw_usage) > 2 else None
+        cached_tokens = cls._coerce_usage_int(raw_usage[3]) if len(raw_usage) > 3 else None
+        reasoning_tokens = cls._coerce_usage_int(raw_usage[9]) if len(raw_usage) > 9 else None
+
+        if (
+            prompt_tokens is None
+            and visible_completion is None
+            and total_tokens is None
+            and reasoning_tokens is None
+        ):
+            return None
+
+        prompt_val = max(0, prompt_tokens or 0)
+        if visible_completion is not None and reasoning_tokens is not None:
+            completion_val = max(0, visible_completion + reasoning_tokens)
+        elif visible_completion is not None:
+            completion_val = max(0, visible_completion)
+        elif reasoning_tokens is not None:
+            completion_val = max(0, reasoning_tokens)
+        elif total_tokens is not None and prompt_tokens is not None:
+            completion_val = max(0, total_tokens - prompt_val)
+        else:
+            completion_val = 0
+
+        total_val = max(0, total_tokens) if total_tokens is not None else (prompt_val + completion_val)
+        if prompt_val <= 0 and completion_val <= 0 and total_val <= 0:
+            return None
+
+        usage: dict[str, Any] = {
+            "prompt_tokens": prompt_val,
+            "completion_tokens": completion_val,
+            "total_tokens": total_val,
+        }
+        if cached_tokens is not None and cached_tokens > 0:
+            usage["prompt_tokens_details"] = {"cached_tokens": cached_tokens}
+        if reasoning_tokens is not None and reasoning_tokens > 0:
+            usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+        return usage
+
     async def _process_stream_event(
         self,
         event: Any,
@@ -5664,6 +5740,25 @@ class AIStudioDriver(BaseDriver):
                     return item
             return None
 
+        def _is_usage_chunk(item: Any) -> bool:
+            if not isinstance(item, str) or not item.startswith("data:"):
+                return False
+            try:
+                parsed = json.loads(item[len("data:") :].strip())
+            except Exception:
+                return False
+            return (
+                isinstance(parsed, dict)
+                and isinstance(parsed.get("usage"), dict)
+                and not parsed.get("choices")
+            )
+
+        def _attempt_terminal_usage_chunk(items: List[Any]) -> str | None:
+            for item in reversed(items):
+                if _is_usage_chunk(item):
+                    return item
+            return None
+
         async def _attempt_clean_regeneration(
             *,
             clean_regeneration: bool,
@@ -5919,6 +6014,7 @@ class AIStudioDriver(BaseDriver):
                 "emitted_text": False,
                 "hard_censorship_hint": False,
                 "rate_limit_hint": False,
+                "usage": None,
             }
 
         async def _process_attempt_stream_event(
@@ -5933,6 +6029,9 @@ class AIStudioDriver(BaseDriver):
                 bool(stream_state.get("rate_limit_hint"))
                 or self._event_looks_rate_limited(parsed_event)
             )
+            extracted_usage = self._extract_usage_from_stream_event(parsed_event)
+            if extracted_usage is not None:
+                stream_state["usage"] = extracted_usage
             emitted = await self._process_stream_event(
                 parsed_event,
                 response_queue,
@@ -6050,6 +6149,11 @@ class AIStudioDriver(BaseDriver):
 
             if emitted_text and (not encountered_error) and (not aborted) and (not self.abort_requested):
                 await self._enqueue_openai_delta(response_queue, "", finish_reason="stop")
+                usage_obj = stream_state.get("usage")
+                if isinstance(usage_obj, dict) and self._token_counter_enabled():
+                    await response_queue.put(
+                        make_openai_usage_sse(self.current_model or "aistudio-auto", usage_obj)
+                    )
 
             return bool(encountered_error)
 
@@ -6638,6 +6742,7 @@ class AIStudioDriver(BaseDriver):
                 return
 
             terminal_stop_chunk: str | None = None
+            terminal_usage_chunk: str | None = None
             final_error_message: str | None = None
             hard_censorship_seen = False
             continue_nudges_sent = 0
@@ -6654,7 +6759,11 @@ class AIStudioDriver(BaseDriver):
                     idle_timeout_s=self.INTERCEPT_IDLE_TIMEOUT_S,
                 ):
                     attempt_items.append(item)
-                    if isinstance(item, str) and (not _is_terminal_stop_chunk(item)):
+                    if (
+                        isinstance(item, str)
+                        and (not _is_terminal_stop_chunk(item))
+                        and (not _is_usage_chunk(item))
+                    ):
                         content = _chunk_delta_content(item)
                         if content == "<think>":
                             attempt_thinking_active = True
@@ -6736,6 +6845,7 @@ class AIStudioDriver(BaseDriver):
                     continue
 
                 terminal_stop_chunk = _attempt_terminal_stop_chunk(attempt_items)
+                terminal_usage_chunk = _attempt_terminal_usage_chunk(attempt_items)
                 final_error_message = attempt_error
                 if (not final_error_message) and (
                     bool(current_attempt_meta.get("no_text_detected")) or (not attempt_stream_released)
@@ -6746,6 +6856,7 @@ class AIStudioDriver(BaseDriver):
                     )
                 if final_error_message or (not attempt_stream_released):
                     terminal_stop_chunk = None
+                    terminal_usage_chunk = None
                 break
 
             if clean_regeneration:
@@ -6761,6 +6872,8 @@ class AIStudioDriver(BaseDriver):
 
             if terminal_stop_chunk and (not final_error_message):
                 yield terminal_stop_chunk
+            if terminal_usage_chunk and (not final_error_message):
+                yield terminal_usage_chunk
 
             if final_error_message:
                 yield f"data: {json.dumps({'error': final_error_message})}\n\n"
