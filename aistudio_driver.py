@@ -310,6 +310,7 @@ class AIStudioDriver(BaseDriver):
     SEND_CLICK_MAX_ATTEMPTS = 3
     SEND_KEYBOARD_SHORTCUT = "ControlOrMeta+Enter"
     MAX_ANTI_CENSORSHIP_NUDGES = 3
+    MAX_HALF_RESPONSE_RETRIES = 3
     CAARS_MEANINGFUL_CHUNK_TARGET = 5
     BACKGROUND_RESILIENCE_BROWSER_ARGS: tuple[str, ...] = (
         "--disable-background-timer-throttling",
@@ -502,6 +503,7 @@ class AIStudioDriver(BaseDriver):
         "anti_censorship",
         "anti_censorship_replacement_message",
         "anti_censorship_continue_nudge",
+        "retry_half_responses",
         "caars_enabled",
         "caars_savior_model",
         "temperature",
@@ -1856,6 +1858,9 @@ class AIStudioDriver(BaseDriver):
             self.config_manager.get_setting("aistudio_behavior", "text_file_message") or ""
         )
         anti_censorship = bool(self.config_manager.get_setting("aistudio_behavior", "anti_censorship"))
+        retry_half_responses = bool(
+            self.config_manager.get_setting("aistudio_behavior", "retry_half_responses")
+        )
         anti_censorship_replacement_message = str(
             self.config_manager.get_setting(
                 "aistudio_behavior",
@@ -1965,6 +1970,7 @@ class AIStudioDriver(BaseDriver):
             "anti_censorship": bool(anti_censorship),
             "anti_censorship_replacement_message": anti_censorship_replacement_message,
             "anti_censorship_continue_nudge": anti_censorship_continue_nudge,
+            "retry_half_responses": bool(retry_half_responses),
             "caars_enabled": bool(caars_enabled),
             "caars_savior_model": caars_savior_model,
             "file_upload_timeout": int(file_upload_timeout),
@@ -5388,6 +5394,7 @@ class AIStudioDriver(BaseDriver):
             "anti_censorship_continue_nudge": str(
                 settings.get("anti_censorship_continue_nudge") or "Continue."
             ),
+            "retry_half_responses": bool(settings.get("retry_half_responses")),
             "caars_enabled": bool(settings.get("caars_enabled")),
             "caars_savior_model": str(settings.get("caars_savior_model") or ""),
             "temperature": (
@@ -5485,6 +5492,7 @@ class AIStudioDriver(BaseDriver):
         queue: asyncio.Queue,
         *,
         send_deepthink: bool,
+        stream_state: Dict[str, Any] | None = None,
     ) -> bool:
         """Translate one parsed AI Studio event into OpenAI-compatible stream chunks."""
         if not isinstance(event, list):
@@ -5506,6 +5514,8 @@ class AIStudioDriver(BaseDriver):
             return False
 
         if is_thinking:
+            if stream_state is not None:
+                stream_state["emitted_thinking_text"] = True
             if not self.thinking_active:
                 if send_deepthink:
                     await self._enqueue_openai_delta(queue, "<think>")
@@ -5515,6 +5525,8 @@ class AIStudioDriver(BaseDriver):
                 return True
             return False
 
+        if stream_state is not None:
+            stream_state["emitted_answer_text"] = True
         if self.thinking_active:
             if send_deepthink:
                 await self._enqueue_openai_delta(queue, "</think>")
@@ -5611,6 +5623,7 @@ class AIStudioDriver(BaseDriver):
             effective_settings["use_system_prompt_field"] = False
         self.current_send_deepthink = bool(effective_settings["send_deepthink"])
         anti_censorship_enabled = bool(effective_settings.get("anti_censorship"))
+        retry_half_responses_enabled = bool(effective_settings.get("retry_half_responses"))
         caars_enabled = bool(effective_settings.get("caars_enabled"))
         request_capture_mode = self._get_request_capture_mode()
         use_cdp_teeing = request_capture_mode == self.REQUEST_CAPTURE_MODE_CDP_TEEING
@@ -6012,6 +6025,8 @@ class AIStudioDriver(BaseDriver):
                 "aborted": False,
                 "encountered_error": False,
                 "emitted_text": False,
+                "emitted_thinking_text": False,
+                "emitted_answer_text": False,
                 "hard_censorship_hint": False,
                 "rate_limit_hint": False,
                 "usage": None,
@@ -6036,6 +6051,7 @@ class AIStudioDriver(BaseDriver):
                 parsed_event,
                 response_queue,
                 send_deepthink=bool(effective_settings["send_deepthink"]),
+                stream_state=stream_state,
             )
             stream_state["emitted_text"] = bool(stream_state.get("emitted_text")) or emitted
 
@@ -6111,6 +6127,8 @@ class AIStudioDriver(BaseDriver):
                 stream_state.get("rate_limit_hint") or response_status == 429
             )
             emitted_text = bool(stream_state.get("emitted_text"))
+            emitted_thinking_text = bool(stream_state.get("emitted_thinking_text"))
+            emitted_answer_text = bool(stream_state.get("emitted_answer_text"))
             encountered_error = bool(stream_state.get("encountered_error"))
             aborted = bool(stream_state.get("aborted"))
             no_text_detected = (not emitted_text) and (not encountered_error) and (not aborted)
@@ -6126,6 +6144,11 @@ class AIStudioDriver(BaseDriver):
                     Logger.warning(
                         "Google AI Studio returned no assistant text, but anti-censorship is enabled. "
                         "Deferring the final decision until blocked-turn checks finish."
+                    )
+                elif retry_half_responses_enabled and emitted_thinking_text and (not emitted_answer_text):
+                    Logger.warning(
+                        "Google AI Studio returned only thinking output with no answer text. "
+                        "Deferring to half-response retry handler."
                     )
                 else:
                     message_text = (
@@ -6144,6 +6167,8 @@ class AIStudioDriver(BaseDriver):
                 "response_status": int(response_status),
                 "encountered_error": bool(encountered_error),
                 "emitted_text": bool(emitted_text),
+                "emitted_thinking_text": bool(emitted_thinking_text),
+                "emitted_answer_text": bool(emitted_answer_text),
                 "aborted": bool(aborted),
             }
 
@@ -6648,6 +6673,7 @@ class AIStudioDriver(BaseDriver):
                     "use_system_prompt_field": bool(effective_settings.get("use_system_prompt_field")),
                     "send_as_text_file": bool(effective_settings.get("send_as_text_file")),
                     "anti_censorship": bool(effective_settings.get("anti_censorship")),
+                    "retry_half_responses": bool(effective_settings.get("retry_half_responses")),
                     "caars_enabled": bool(effective_settings.get("caars_enabled")),
                     "caars_savior_model": str(effective_settings.get("caars_savior_model") or ""),
                 },
@@ -6714,7 +6740,7 @@ class AIStudioDriver(BaseDriver):
                     yield f"data: {json.dumps({'error': setup_error})}\n\n"
                     return
 
-            if not anti_censorship_enabled:
+            if (not anti_censorship_enabled) and (not retry_half_responses_enabled):
                 if clean_regeneration:
                     self.cache_manager.write_cache(self.clean_regen_message_cache_key, formatted_message)
                     self._write_clean_regeneration_state(clean_regen_state)
@@ -6746,6 +6772,7 @@ class AIStudioDriver(BaseDriver):
             final_error_message: str | None = None
             hard_censorship_seen = False
             continue_nudges_sent = 0
+            half_response_retries = 0
 
             while True:
                 attempt_items: List[Any] = []
@@ -6770,11 +6797,20 @@ class AIStudioDriver(BaseDriver):
                         elif content == "</think>":
                             attempt_thinking_active = False
 
-                        if (not attempt_stream_released) and content:
-                            blocked_now = await self._is_latest_assistant_turn_content_blocked(
-                                timeout_ms=75
-                            )
-                            if not blocked_now:
+                        ready_to_release = bool(content)
+                        if retry_half_responses_enabled and (
+                            attempt_thinking_active or content in ("<think>", "</think>")
+                        ):
+                            ready_to_release = False
+
+                        if (not attempt_stream_released) and ready_to_release:
+                            if anti_censorship_enabled:
+                                blocked_now = await self._is_latest_assistant_turn_content_blocked(
+                                    timeout_ms=75
+                                )
+                                if not blocked_now:
+                                    attempt_stream_released = True
+                            else:
                                 attempt_stream_released = True
 
                         if attempt_stream_released:
@@ -6795,7 +6831,7 @@ class AIStudioDriver(BaseDriver):
 
                 attempt_error = _attempt_error_message(attempt_items)
                 hard_censored = False
-                if not attempt_stream_released:
+                if anti_censorship_enabled and (not attempt_stream_released):
                     hard_censored = await self._is_latest_assistant_turn_content_blocked(
                         timeout_ms=750
                     )
@@ -6841,6 +6877,44 @@ class AIStudioDriver(BaseDriver):
                     if retry_error:
                         final_error_message = retry_error
                         terminal_stop_chunk = None
+                        break
+                    continue
+
+                half_response_detected = bool(
+                    retry_half_responses_enabled
+                    and (not attempt_stream_released)
+                    and (not attempt_error)
+                    and bool(current_attempt_meta.get("emitted_thinking_text"))
+                    and (not bool(current_attempt_meta.get("emitted_answer_text")))
+                )
+                if half_response_detected:
+                    clear_clean_regeneration_cache(
+                        self.cache_manager,
+                        self.clean_regen_message_cache_key,
+                        self.clean_regen_state_cache_key,
+                    )
+                    if half_response_retries >= self.MAX_HALF_RESPONSE_RETRIES:
+                        final_error_message = (
+                            "Google AI Studio stalled after emitting only thinking output with "
+                            "no answer, and Retry Half Responses could not recover it after 3 retries."
+                        )
+                        terminal_stop_chunk = None
+                        terminal_usage_chunk = None
+                        break
+
+                    half_response_retries += 1
+                    Logger.warning(
+                        "Google AI Studio: half response detected (thinking without answer). "
+                        f"Refreshing chat and retrying ({half_response_retries}/{self.MAX_HALF_RESPONSE_RETRIES})..."
+                    )
+                    retry_error = await _start_new_chat_attempt(
+                        formatted_message=formatted_message,
+                        system_prompt_text=system_prompt_text,
+                    )
+                    if retry_error:
+                        final_error_message = retry_error
+                        terminal_stop_chunk = None
+                        terminal_usage_chunk = None
                         break
                     continue
 
