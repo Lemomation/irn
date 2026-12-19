@@ -322,6 +322,8 @@ class AIStudioDriver(BaseDriver):
         flags=re.IGNORECASE,
     )
     LOWEST_LEVEL_BY_MODEL: Dict[str, str] = {
+        "gemini-helium": "Minimal",
+        "gemini-helium-preview": "Minimal",
         "gemini-4-carbon": "Low",
         "gemini-4-carbon-preview": "Low",
         "gemini-4-neon": "Low",
@@ -347,6 +349,8 @@ class AIStudioDriver(BaseDriver):
         "gemma-4-31b-it": "Minimal",
     }
     THINKING_LEVELS_BY_MODEL: Dict[str, tuple[str, ...]] = {
+        "gemini-helium": ("Minimal", "Low", "Medium", "High", "Extra High"),
+        "gemini-helium-preview": ("Minimal", "Low", "Medium", "High", "Extra High"),
         "gemini-4-carbon": ("Low", "Medium", "High"),
         "gemini-4-carbon-preview": ("Low", "Medium", "High"),
         "gemini-4-neon": ("Low", "Medium", "High", "Extra High"),
@@ -399,6 +403,13 @@ class AIStudioDriver(BaseDriver):
         "gemini-2.5-flash-lite": (512, 24576),
     }
     MODEL_CONFIGS: Dict[str, Dict[str, Any]] = {
+        "Gemini 4 Helium": {
+            "base_id": "gemini-helium",
+            "selector_id": "model-carousel-row-models/gemini-helium",
+            "supports_temperature": False,
+            "supports_top_p": False,
+            "max_output_tokens": 1048576,
+        },
         "Gemini 4 Carbon": {
             "base_id": "gemini-4-carbon",
             "selector_id": "model-carousel-row-models/gemini-4-carbon",

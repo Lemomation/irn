@@ -1,8 +1,8 @@
 {
-  "version": "2.9.7-rev3",
+  "version": "2.9.8",
   "aua": true,
   "severity": 3,
   "pu": "none",
   "pufref": "none",
-  "summary": "Added GLM-5.4 support (retiring GLM-5.2) and switched /v1/chat/completions to emit reasoning_content instead of <think> tags for native thinking drawers. Also introduces Background Mode on Windows/Linux and immediate request cancellation on client disconnect—huge thanks to @ciroprogamer for PR #6 and PR #7!"
+  "summary": "Added support for Google's new Gemini 4 Helium (gemini-helium) in Google AI Studio, including all five thinking levels (Minimal, Low, Medium, High, Extra High) and 1M max output tokens. Also adds a configurable Token Counter with usage extraction and fallback estimation, plus a Retry Half Responses toggle for thinking-only stalls."
 }
