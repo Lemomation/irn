@@ -2012,7 +2012,26 @@ class AIStudioDriver(BaseDriver):
             content = None
         if content is None and isinstance(message, dict):
             content = message.get("content", "")
-        return "" if content is None else str(content)
+        if content is None:
+            return ""
+        if isinstance(content, list):
+            parts: list[str] = []
+            for item in content:
+                if isinstance(item, str):
+                    if item:
+                        parts.append(item)
+                elif isinstance(item, dict):
+                    item_type = str(item.get("type") or "").strip().lower()
+                    if item_type == "text":
+                        text_val = item.get("text")
+                        if isinstance(text_val, str) and text_val:
+                            parts.append(text_val)
+                    elif item_type == "image_url":
+                        parts.append("[image]")
+                    elif item_type == "input_audio":
+                        parts.append("[audio]")
+            return "\n".join(parts)
+        return str(content)
 
     def _strip_leading_rendered_injection(self, text: str, injection_text: str) -> str:
         """Remove one rendered injection prefix from a formatted prompt."""
@@ -2202,6 +2221,8 @@ class AIStudioDriver(BaseDriver):
             filename=f"prompt_{part_index}.txt",
         )
 
+    MAX_REMOTE_MEDIA_BYTES = 20 * 1024 * 1024  # 20 MB cap for remote media downloads
+
     async def _materialize_media_part_payload_async(
         self, part: Dict[str, Any], *, part_index: int
     ) -> dict[str, Any]:
@@ -2220,10 +2241,27 @@ class AIStudioDriver(BaseDriver):
                 raw_bytes = unquote_to_bytes(data_part)
         elif url.startswith(("http://", "https://")):
             client = await self._get_http_client()
-            resp = await client.get(url, follow_redirects=True, timeout=25.0)
-            resp.raise_for_status()
-            raw_bytes = bytes(resp.content)
-            declared_mime = str(resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            async with client.stream("GET", url, follow_redirects=True, timeout=25.0) as resp:
+                resp.raise_for_status()
+                declared_mime = str(resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                content_length = resp.headers.get("content-length")
+                if content_length:
+                    try:
+                        if int(content_length) > self.MAX_REMOTE_MEDIA_BYTES:
+                            raise ValueError(
+                                f"Remote media exceeds maximum allowed size ({self.MAX_REMOTE_MEDIA_BYTES} bytes)."
+                            )
+                    except ValueError as exc:
+                        if "exceeds maximum" in str(exc):
+                            raise
+                chunks = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    chunks.extend(chunk)
+                    if len(chunks) > self.MAX_REMOTE_MEDIA_BYTES:
+                        raise ValueError(
+                            f"Remote media exceeds maximum allowed size ({self.MAX_REMOTE_MEDIA_BYTES} bytes)."
+                        )
+                raw_bytes = bytes(chunks)
         else:
             raise ValueError(f"Unsupported image_url scheme: {url[:48]}")
 

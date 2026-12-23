@@ -541,10 +541,36 @@ def strip_macros_from_messages(
 
     last_msg = messages[last_user_index]
     content = _get_message_field(last_msg, "content", "")
-    if not isinstance(content, str):
+    overrides: Dict[str, Any] = {}
+    cleaned_content: Any = content
+
+    if isinstance(content, str):
+        cleaned_content, overrides = extract_macro_overrides(content, macro_actions=macro_actions)
+    elif isinstance(content, list):
+        new_parts = list(content)
+        changed = False
+        for part_idx, item in enumerate(content):
+            if isinstance(item, str):
+                cleaned_item, item_overrides = extract_macro_overrides(item, macro_actions=macro_actions)
+                if item_overrides:
+                    new_parts[part_idx] = cleaned_item
+                    overrides.update(item_overrides)
+                    changed = True
+            elif isinstance(item, dict) and str(item.get("type") or "").strip().lower() == "text":
+                text_val = item.get("text")
+                if isinstance(text_val, str):
+                    cleaned_item, item_overrides = extract_macro_overrides(text_val, macro_actions=macro_actions)
+                    if item_overrides:
+                        updated_item = dict(item)
+                        updated_item["text"] = cleaned_item
+                        new_parts[part_idx] = updated_item
+                        overrides.update(item_overrides)
+                        changed = True
+        if changed:
+            cleaned_content = new_parts
+    else:
         return messages, {}
 
-    cleaned_content, overrides = extract_macro_overrides(content, macro_actions=macro_actions)
     if not overrides:
         return messages, {}
 
@@ -659,6 +685,8 @@ def _coerce_message_text_for_formatting(content: Any) -> str:
                         parts.append(text_val)
                 elif item_type == "image_url":
                     parts.append("[image]")
+                elif item_type == "input_audio":
+                    parts.append("[audio]")
         return "\n".join(parts)
     return str(content)
 
