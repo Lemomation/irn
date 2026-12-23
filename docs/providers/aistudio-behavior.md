@@ -277,6 +277,16 @@ Controls how long IntenseRP waits (in seconds) for the send button to become ava
 
 :material-arrow-right: **Settings** -> **Provider Behavior** -> **Google AI Studio** -> **File Upload Timeout**
 
+### Inline Images & Audio
+
+When an OpenAI-compatible request includes `image_url` or `input_audio` blocks inside message `content` lists, Google AI Studio splits the transcript around each media item and uploads the text chunks and media sequentially (`prompt_1.txt` -> `media_1.ext` -> `prompt_2.txt` -> ...) to preserve inline placement.
+
+- Supports both `data:` URIs (base64 or URL-encoded) and `http(s)://` URLs.
+- Remote downloads are streamed with a **20 MB** per-file size limit.
+- Text-only requests bypass this path completely and keep the normal text/file behavior.
+- Per-message `[[macros]]` are still stripped cleanly from text parts inside multimodal messages.
+- Leading multimodal `system` messages render `[image]` / `[audio]` placeholders instead of dumping raw base64 dicts.
+
 ---
 
 ## :material-tune: Sampling and output controls

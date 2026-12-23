@@ -8,6 +8,31 @@ icon: material/newspaper-variant-outline
 
 This page is the changelog for the latest news and updates about IntenseRP Next.
 
+## December 23, 2026 - Update 2.9.8-rev1
+
+A lot happened between the last news blog and today, but updates have been coming consistently. Google retired Argon 😢, released Neon and Helium, Z.ai released GLM-5.4, and recently Kimi released **K3.2 Flash**.
+
+Haven't had the chance to test it yet (partly because it's always over capacity), but it'll be censored anyway so it doesn't really matter.
+
+One of the most important things I did was update how model thinking blocks are handled, so now it uses the modern standard instead of the old `<think></think>` tags (reminds me of the good old days of DeepSeek V3).
+
+We also merged community contributions from **@Axodique** for inline images/audio in Google AI Studio (PR #9) and opt-in XML tool calling behind an off-by-default **Enable Tool Calling** toggle (PR #8).
+
+That's pretty much all — I also started a Ko-fi, btw.
+
+Bye and thanks to everyone for using and contributing to IRN.
+
+**TL;DR**:
+- Added **Kimi K3.2 Flash** support for Moonshot (`k3d2-flash`, `k3-2-flash-*` API IDs, search control fix).
+- Modernized thinking-block handling (replacing legacy `<think></think>` tags).
+- Merged **PR #9** by @Axodique for inline images and audio in Google AI Studio (with hardened macro stripping and a 20 MB remote download cap).
+- Merged **PR #8** by @Axodique for XML tool calling behind an off-by-default **Enable Tool Calling** toggle (**API Server** → **Request Controls**).
+
+[Full Release Notes](https://github.com/Lemomation/irn/releases/tag/v2.9.8-rev1){ .md-button .md-button--primary }
+[GitHub Repository](https://github.com/Lemomation/irn){ .md-button }
+
+---
+
 ## November 13, 2026 - Update 2.9.7
 
 Okay, so this update was actually one of the bigger ones, initially I just wanted to add support for Qwen 4 and dip out, but then, providers changed a few things so I had to fix it too.

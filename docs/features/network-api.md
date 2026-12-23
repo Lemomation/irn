@@ -161,6 +161,20 @@ Disable this setting, or remove a provider from **Reasoning Effort Providers**, 
 
 ---
 
+## :material-wrench-outline: Enable Tool Calling { #enable-tool-calling }
+
+OpenAI-compatible clients can send `tools` and `tool_choice` on `/v1/chat/completions` using prompt-based XML emulation (`<tools>`, `<tool_call>`, `<tool_response>`). This is **disabled by default**:
+
+:material-arrow-right: **Settings** → **API Server** → **Request Controls** → **Enable Tool Calling**
+
+- When **off** (default), incoming `tools` payloads are ignored and responses are left untouched.
+- When **on**, IntenseRP injects tool instructions as a system message and parses `<tool_call>` JSON blocks after thinking-tag extraction, emitting OpenAI-style `tool_calls` (streaming and non-streaming) with `finish_reason: "tool_calls"`.
+
+!!! note "Multimodal content support"
+    `/v1/chat/completions` also accepts OpenAI multimodal message lists (`text`, `image_url`, and `input_audio`). Google AI Studio uploads inline media directly via interleaved file uploads; other providers fall back to text with `[image]` / `[audio]` placeholders.
+
+---
+
 ## :material-key-variant: Require API Keys
 
 Add an extra layer of security by requiring an API key for all incoming requests. When enabled, clients must include a valid key in the `Authorization` header.
