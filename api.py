@@ -288,7 +288,7 @@ class _ApiCorsMiddleware:
 
 class Message(BaseModel):
     role: str
-    content: str
+    content: Optional[Any] = ""
     name: Optional[str] = None
 
 class ChatCompletionRequest(BaseModel):
