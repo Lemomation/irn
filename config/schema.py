@@ -3273,6 +3273,20 @@ SCHEMA = [
                 docs_anchor="api-reasoning-effort",
             ),
             SettingField(
+                key="enable_tool_calling",
+                label="Enable Tool Calling",
+                type=SettingType.BOOLEAN,
+                default=False,
+                tooltip=(
+                    "Enable OpenAI-compatible prompt-based XML tool/function calling "
+                    "(`tools` / `tool_choice`) on `/v1/chat/completions`. When off, "
+                    "`tools` payloads are ignored and responses are left untouched."
+                ),
+                front_tooltip=(
+                    "Opt-in XML tool calling support for OpenAI-compatible requests."
+                ),
+            ),
+            SettingField(
                 key="enable_token_counter",
                 label="Enable Token Counter",
                 type=SettingType.BOOLEAN,
@@ -3497,6 +3511,7 @@ SETTINGS_CARDS = {
         field_refs=[
             ("network_settings", "accept_reasoning_effort"),
             ("network_settings", "accept_reasoning_effort_providers"),
+            ("network_settings", "enable_tool_calling"),
         ],
     ),
     "server_token_counter": SettingCard(
