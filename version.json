@@ -1,8 +1,8 @@
 {
-  "version": "2.9.8",
+  "version": "2.9.8-rev1",
   "aua": true,
   "severity": 3,
   "pu": "none",
   "pufref": "none",
-  "summary": "Added support for Google's new Gemini 4 Helium (gemini-helium) in Google AI Studio, including all five thinking levels (Minimal, Low, Medium, High, Extra High) and 1M max output tokens. Also adds a configurable Token Counter with usage extraction and fallback estimation, plus a Retry Half Responses toggle for thinking-only stalls."
+  "summary": "Added Kimi K3.2 Flash support for Moonshot (k3d2-flash, k3-2-flash-* API IDs, and search control fix). Merged PR #9 for inline images and audio in Google AI Studio via interleaved uploads, hardened with multimodal macro stripping, safe system-message formatting, and a 20 MB download cap. Merged PR #8 for XML tool calling behind an off-by-default Enable Tool Calling toggle (API Server -> Request Controls)."
 }
