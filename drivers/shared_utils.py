@@ -640,6 +640,29 @@ def write_clean_regeneration_state(
     )
 
 
+def _coerce_message_text_for_formatting(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, str):
+                if item:
+                    parts.append(item)
+            elif isinstance(item, dict):
+                item_type = str(item.get("type") or "").strip().lower()
+                if item_type == "text":
+                    text_val = item.get("text")
+                    if isinstance(text_val, str) and text_val:
+                        parts.append(text_val)
+                elif item_type == "image_url":
+                    parts.append("[image]")
+        return "\n".join(parts)
+    return str(content)
+
+
 def format_messages(config_manager: Any, messages: Union[str, List[Any]]) -> str:
     """Render messages through the configurable formatting pipeline.
 
@@ -658,7 +681,7 @@ def format_messages(config_manager: Any, messages: Union[str, List[Any]]) -> str
             formatted_parts = []
             for msg in messages:
                 role = _get_message_field(msg, "role", "")
-                content = _get_message_field(msg, "content", "")
+                content = _coerce_message_text_for_formatting(_get_message_field(msg, "content", ""))
                 formatted_parts.append(f"{role}: {content}")
             return "\n".join(formatted_parts)
         return messages
@@ -675,7 +698,7 @@ def format_messages(config_manager: Any, messages: Union[str, List[Any]]) -> str
         use_msg_objects = bool(config_manager.get_setting("formatting", "enable_msg_objects"))
         for msg in messages:
             role_raw = _get_message_field(msg, "role", "")
-            content = _get_message_field(msg, "content", "")
+            content = _coerce_message_text_for_formatting(_get_message_field(msg, "content", ""))
             msg_name = _get_message_name(msg) if use_msg_objects else None
 
             display_role = "System"
@@ -726,6 +749,196 @@ def format_request_messages(config_manager: Any, messages: Union[str, List[Any]]
     if isinstance(messages, str):
         return messages
     return format_messages(config_manager, messages)
+
+
+def _extract_message_media_parts(msg: Any) -> list[dict[str, Any]]:
+    raw_content = _get_message_field(msg, "content", "")
+    role = _coerce_role(msg).strip().lower()
+    parts: list[dict[str, Any]] = []
+
+    if isinstance(raw_content, list):
+        for item in raw_content:
+            if isinstance(item, str):
+                if item:
+                    parts.append({"kind": "text", "text": item})
+                continue
+            if not isinstance(item, dict):
+                continue
+
+            item_type = str(item.get("type") or "").strip().lower()
+            if item_type == "text":
+                text_val = item.get("text")
+                if isinstance(text_val, str) and text_val:
+                    parts.append({"kind": "text", "text": text_val})
+            elif item_type == "image_url":
+                img_obj = item.get("image_url")
+                url = img_obj.get("url") if isinstance(img_obj, dict) else img_obj
+                if isinstance(url, str) and url.strip():
+                    parts.append({"kind": "image", "url": url.strip()})
+            elif item_type == "input_audio":
+                audio_obj = item.get("input_audio")
+                if isinstance(audio_obj, dict):
+                    data_b64 = str(audio_obj.get("data") or "").strip()
+                    fmt = str(audio_obj.get("format") or "wav").strip().lower() or "wav"
+                    if data_b64:
+                        parts.append({"kind": "image", "url": f"data:audio/{fmt};base64,{data_b64}"})
+    elif raw_content is not None:
+        text_val = str(raw_content)
+        if text_val:
+            parts.append({"kind": "text", "text": text_val})
+
+    tool_calls = _get_message_field(msg, "tool_calls")
+    if role == "assistant" and isinstance(tool_calls, list) and tool_calls:
+        tc_blocks: list[str] = []
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            raw_args = fn.get("arguments", "{}")
+            parsed_args: Any = raw_args
+            if isinstance(raw_args, str):
+                try:
+                    parsed_args = json.loads(raw_args)
+                except Exception:
+                    parsed_args = raw_args
+            elif raw_args is None:
+                parsed_args = {}
+            payload = {"name": name, "arguments": parsed_args}
+            tc_blocks.append(f"<tool_call>\n{json.dumps(payload, ensure_ascii=False)}\n</tool_call>")
+        if tc_blocks:
+            joined = "\n".join(tc_blocks)
+            if parts and parts[-1]["kind"] == "text":
+                parts[-1]["text"] = f"{parts[-1]['text']}\n{joined}" if parts[-1]["text"].strip() else joined
+            else:
+                parts.append({"kind": "text", "text": joined})
+
+    if role == "tool":
+        tool_name = str(_get_message_field(msg, "name", "") or "").strip()
+        call_id = str(_get_message_field(msg, "tool_call_id", "") or "").strip()
+        header_parts: list[str] = []
+        if tool_name:
+            header_parts.append(f'name="{tool_name}"')
+        if call_id:
+            header_parts.append(f'call_id="{call_id}"')
+        attrs = (" " + " ".join(header_parts)) if header_parts else ""
+        parts = [
+            {"kind": "text", "text": f"<tool_response{attrs}>\n"},
+            *parts,
+            {"kind": "text", "text": "\n</tool_response>"},
+        ]
+
+    return parts
+
+
+def format_request_segments(
+    config_manager: Any,
+    messages: Union[str, List[Any]],
+    *,
+    name_source_messages: Optional[List[Any]] = None,
+    include_injection: bool = True,
+) -> Optional[list[dict[str, Any]]]:
+    """
+    If `messages` contains inline images/media, render an ordered list of
+    coalesced text & media segments (`{"kind": "text", "text": ...}` /
+    `{"kind": "image", "url": ...}`). Returns None for text-only requests.
+    """
+    if not isinstance(messages, list):
+        return None
+
+    per_message_parts: list[tuple[Any, list[dict[str, Any]]]] = []
+    has_media = False
+    for msg in messages:
+        parts = _extract_message_media_parts(msg)
+        if any(p.get("kind") != "text" for p in parts):
+            has_media = True
+        per_message_parts.append((msg, parts))
+
+    if not has_media:
+        return None
+
+    apply_formatting = bool(config_manager.get_setting("formatting", "apply_formatting"))
+    name_source = name_source_messages if name_source_messages is not None else messages
+    user_name, char_name = _resolve_display_names(config_manager, name_source)
+
+    if apply_formatting:
+        template = str(config_manager.get_setting("formatting", "formatting_template") or "").replace("\\n", "\n")
+        divider = str(config_manager.get_setting("formatting", "formatting_divider") or "").replace("\\n", "\n")
+        use_msg_objects = bool(config_manager.get_setting("formatting", "enable_msg_objects"))
+    else:
+        template = ""
+        divider = "\n"
+        use_msg_objects = False
+
+    raw_segments: list[dict[str, Any]] = []
+    for idx, (msg, parts) in enumerate(per_message_parts):
+        if idx > 0 and divider:
+            raw_segments.append({"kind": "text", "text": divider})
+
+        role_raw = _get_message_field(msg, "role", "")
+        if not apply_formatting:
+            raw_segments.append({"kind": "text", "text": f"{role_raw}: "})
+            raw_segments.extend(parts)
+            continue
+
+        msg_name = _get_message_name(msg) if use_msg_objects else None
+        display_role = "System"
+        display_name = "System"
+        if role_raw == "user":
+            display_role = "User"
+            display_name = msg_name if msg_name else user_name
+        elif role_raw == "assistant":
+            display_role = "Character"
+            display_name = msg_name if msg_name else char_name
+        elif role_raw == "tool":
+            display_role = "Tool"
+            display_name = msg_name if msg_name else "Tool"
+
+        if "{{content}}" in template:
+            prefix_tmpl, suffix_tmpl = template.split("{{content}}", 1)
+            prefix = prefix_tmpl.replace("{{name}}", str(display_name)).replace("{{role}}", str(display_role))
+            suffix = suffix_tmpl.replace("{{name}}", str(display_name)).replace("{{role}}", str(display_role))
+            if prefix:
+                raw_segments.append({"kind": "text", "text": prefix})
+            raw_segments.extend(parts)
+            if suffix:
+                raw_segments.append({"kind": "text", "text": suffix})
+        else:
+            rendered = template.replace("{{name}}", str(display_name)).replace("{{role}}", str(display_role))
+            if rendered:
+                raw_segments.append({"kind": "text", "text": rendered})
+            raw_segments.extend(p for p in parts if p.get("kind") != "text")
+
+    if include_injection and apply_formatting:
+        injection_pos = config_manager.get_setting("formatting", "injection_position")
+        injection_content = config_manager.get_setting("formatting", "injection_content")
+        if injection_content:
+            rendered_injection = _render_injection(str(injection_content), user_name, char_name)
+            if rendered_injection:
+                if injection_pos == "Before":
+                    raw_segments.insert(0, {"kind": "text", "text": rendered_injection + "\n"})
+                else:
+                    raw_segments.append({"kind": "text", "text": "\n" + rendered_injection})
+
+    coalesced: list[dict[str, Any]] = []
+    for seg in raw_segments:
+        if seg.get("kind") == "text":
+            txt = str(seg.get("text") or "")
+            if not txt:
+                continue
+            if coalesced and coalesced[-1].get("kind") == "text":
+                coalesced[-1]["text"] += txt
+            else:
+                coalesced.append({"kind": "text", "text": txt})
+        else:
+            coalesced.append(seg)
+
+    return [
+        seg for seg in coalesced
+        if seg.get("kind") != "text" or str(seg.get("text") or "").strip() != ""
+    ]
 
 
 def resolve_rendered_injection(

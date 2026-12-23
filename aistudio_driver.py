@@ -3,7 +3,9 @@
 import asyncio
 import base64
 import codecs
+import hashlib
 import json
+import mimetypes
 import os
 import random
 import re
@@ -12,7 +14,7 @@ import shutil
 import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Union
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote_to_bytes, urlencode, urlsplit, urlunsplit
 
 import httpx
 from dotenv import load_dotenv
@@ -24,6 +26,7 @@ from drivers.shared_utils import (
     clear_clean_regeneration_cache,
     extract_macro_overrides,
     format_request_messages,
+    format_request_segments,
     make_openai_delta_sse,
     make_openai_usage_sse,
     resolve_rendered_injection,
@@ -2085,6 +2088,155 @@ class AIStudioDriver(BaseDriver):
         system_prompt_text = "\n\n".join(part for part in system_prompt_parts if part)
         return formatted_message, system_prompt_text
 
+    _MIME_EXT_MAP: Dict[str, str] = {
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/webp": ".webp",
+        "image/gif": ".gif",
+        "image/bmp": ".bmp",
+        "image/tiff": ".tiff",
+        "audio/mpeg": ".mp3",
+        "audio/mp3": ".mp3",
+        "audio/wav": ".wav",
+        "audio/ogg": ".ogg",
+        "audio/webm": ".webm",
+        "application/pdf": ".pdf",
+    }
+
+    @classmethod
+    def _sniff_media_mime_and_ext(cls, raw_bytes: bytes, declared_mime: str = "") -> tuple[str, str]:
+        mime = str(declared_mime or "").strip().lower().split(";", 1)[0]
+        if mime in cls._MIME_EXT_MAP:
+            return mime, cls._MIME_EXT_MAP[mime]
+
+        if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png", ".png"
+        if raw_bytes.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg", ".jpg"
+        if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif", ".gif"
+        if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+            return "image/webp", ".webp"
+        if raw_bytes.startswith(b"BM"):
+            return "image/bmp", ".bmp"
+        if raw_bytes.startswith(b"%PDF"):
+            return "application/pdf", ".pdf"
+
+        guessed_ext = mimetypes.guess_extension(mime) if mime else None
+        if guessed_ext:
+            return (mime or "application/octet-stream"), guessed_ext
+        return (mime or "image/png"), ".png"
+
+    @staticmethod
+    def _media_part_cache_tag(part: Dict[str, Any]) -> str:
+        url = str(part.get("url") or "").strip()
+        digest = hashlib.sha256(url.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        return f"[MEDIA:{digest}]"
+
+    def _prepare_prompt_payload_and_parts(
+        self, message_for_formatting: Union[str, List[Any]]
+    ) -> tuple[str, str, Optional[list[dict[str, Any]]]]:
+        """Build prompt payload plus optional ordered text/media upload parts."""
+        if isinstance(message_for_formatting, str):
+            formatted, sys_prompt = self._prepare_prompt_payload(message_for_formatting)
+            return formatted, sys_prompt, None
+
+        use_sys_field = self._use_system_prompt_field_enabled()
+        system_prompt_text = ""
+
+        if use_sys_field and isinstance(message_for_formatting, list):
+            leading_system_messages, remaining_messages = split_leading_system_messages(
+                message_for_formatting
+            )
+            system_prompt_parts: list[str] = []
+            for item in leading_system_messages:
+                content = self._message_content_as_text(item).strip()
+                if content:
+                    system_prompt_parts.append(content)
+
+            injection_position, rendered_injection = resolve_rendered_injection(
+                self.config_manager,
+                message_for_formatting,
+            )
+            use_before_injection = (
+                bool(rendered_injection)
+                and str(injection_position or "").strip().lower() == "before"
+            )
+            if use_before_injection:
+                rendered_injection = str(rendered_injection or "").strip()
+                if rendered_injection:
+                    system_prompt_parts.append(rendered_injection)
+
+            system_prompt_text = "\n\n".join(part for part in system_prompt_parts if part)
+            segments = format_request_segments(
+                self.config_manager,
+                remaining_messages,
+                name_source_messages=message_for_formatting,
+                include_injection=not use_before_injection,
+            )
+        else:
+            segments = format_request_segments(
+                self.config_manager,
+                message_for_formatting,
+                include_injection=True,
+            )
+
+        if not segments:
+            formatted, sys_prompt = self._prepare_prompt_payload(message_for_formatting)
+            return formatted, sys_prompt, None
+
+        cache_chunks: list[str] = []
+        for seg in segments:
+            if seg.get("kind") == "text":
+                cache_chunks.append(str(seg.get("text") or ""))
+            else:
+                cache_chunks.append(self._media_part_cache_tag(seg))
+
+        formatted_signature = "\n".join(cache_chunks)
+        return formatted_signature, system_prompt_text, segments
+
+    def _materialize_media_part_payload(self, part: Dict[str, Any], *, part_index: int) -> dict[str, Any]:
+        return build_prompt_text_file_payload(
+            str(part.get("text") or ""),
+            filename=f"prompt_{part_index}.txt",
+        )
+
+    async def _materialize_media_part_payload_async(
+        self, part: Dict[str, Any], *, part_index: int
+    ) -> dict[str, Any]:
+        url = str(part.get("url") or "").strip()
+        declared_mime = ""
+        raw_bytes = b""
+
+        if url.startswith("data:"):
+            if "," not in url:
+                raise ValueError("Malformed data: URI in image_url.")
+            header, data_part = url.split(",", 1)
+            declared_mime = header[5:].split(";", 1)[0].strip().lower()
+            if ";base64" in header.lower():
+                raw_bytes = base64.b64decode(data_part)
+            else:
+                raw_bytes = unquote_to_bytes(data_part)
+        elif url.startswith(("http://", "https://")):
+            client = await self._get_http_client()
+            resp = await client.get(url, follow_redirects=True, timeout=25.0)
+            resp.raise_for_status()
+            raw_bytes = bytes(resp.content)
+            declared_mime = str(resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        else:
+            raise ValueError(f"Unsupported image_url scheme: {url[:48]}")
+
+        if not raw_bytes:
+            raise ValueError("Decoded image payload is empty.")
+
+        mime, ext = self._sniff_media_mime_and_ext(raw_bytes, declared_mime)
+        return {
+            "name": f"media_{part_index}{ext}",
+            "mimeType": mime,
+            "buffer": raw_bytes,
+        }
+
     async def _read_toggle_state_by_aria_label(self, aria_label: str) -> Optional[bool]:
         """Best-effort read a switch state using the control's aria-label."""
         if not self.page:
@@ -3495,6 +3647,68 @@ class AIStudioDriver(BaseDriver):
             return
         return await self._upload_file_with_ack(file_spec)
 
+    async def _read_prompt_media_state(self) -> dict[str, Any]:
+        if not self.page:
+            return {
+                "containerCount": 0,
+                "chipCount": 0,
+                "removeBtnCount": 0,
+                "spinnerCount": 0,
+                "signature": "",
+            }
+        try:
+            state = await self.page.evaluate(
+                """(containerSelector) => {
+                    const isVisible = (el) => {
+                        if (!el) return false;
+                        const rect = el.getBoundingClientRect();
+                        if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+                        const style = window.getComputedStyle(el);
+                        return !!style && style.visibility !== 'hidden' && style.display !== 'none';
+                    };
+                    const containers = Array.from(document.querySelectorAll(containerSelector)).filter(isVisible);
+                    let chipCount = 0;
+                    let removeBtnCount = 0;
+                    let spinnerCount = 0;
+                    const sigParts = [];
+                    for (const container of containers) {
+                        const removeBtns = Array.from(container.querySelectorAll(
+                            "button[aria-label*='Remove'], button[aria-label*='Delete'], button[mattooltip*='Remove']"
+                        )).filter(isVisible);
+                        const directChildren = Array.from(container.children || []).filter(isVisible);
+                        const mediaItems = Array.from(container.querySelectorAll(
+                            "ms-prompt-media, .media-container, .file-chip, img, video, audio"
+                        )).filter(isVisible);
+                        chipCount += Math.max(directChildren.length, removeBtns.length, mediaItems.length, 1);
+                        removeBtnCount += removeBtns.length;
+                        const spinners = Array.from(container.querySelectorAll(
+                            "mat-spinner, mat-progress-spinner, [role='progressbar'], .spinner, .loading"
+                        )).filter(isVisible);
+                        spinnerCount += spinners.length;
+                        sigParts.push(`${directChildren.length}:${removeBtns.length}:${mediaItems.length}:${(container.innerText || '').trim().slice(0, 200)}`);
+                    }
+                    return {
+                        containerCount: containers.length,
+                        chipCount,
+                        removeBtnCount,
+                        spinnerCount,
+                        signature: sigParts.join('|'),
+                    };
+                }""",
+                self.PROMPT_MEDIA_CONTAINER_SELECTOR,
+            )
+            if isinstance(state, dict):
+                return state
+        except Exception:
+            pass
+        return {
+            "containerCount": 0,
+            "chipCount": 0,
+            "removeBtnCount": 0,
+            "spinnerCount": 0,
+            "signature": "",
+        }
+
     async def _upload_file_with_ack(self, file_spec: Any) -> None:
         """Upload a file and handle the copyright acknowledgement dialog if it appears."""
         if not self.page:
@@ -3502,26 +3716,54 @@ class AIStudioDriver(BaseDriver):
 
         temp_dir: str | None = None
         temp_path: str | None = None
+        before_media_state = await self._read_prompt_media_state()
+
+        async def _dismiss_media_menu_if_open() -> None:
+            if not self.page:
+                return
+            try:
+                ack_dialog = await self._find_first_visible(
+                    [self.UPLOAD_ACK_DIALOG_CONTAINER_SELECTOR, self.UPLOAD_ACK_DIALOG_TITLE_SELECTOR],
+                    timeout_ms=0,
+                )
+                if ack_dialog is not None:
+                    return
+                menu = await self._find_first_visible([".mat-mdc-menu-panel", ".mat-mdc-menu-content"], timeout_ms=0)
+                if menu is not None:
+                    await self.page.keyboard.press("Escape")
+                    await asyncio.sleep(0.1)
+            except Exception:
+                pass
+
+        async def _new_media_settled() -> bool:
+            state = await self._read_prompt_media_state()
+            if state.get("containerCount", 0) <= 0:
+                return False
+            grew = (
+                state.get("containerCount", 0) > before_media_state.get("containerCount", 0)
+                or state.get("chipCount", 0) > before_media_state.get("chipCount", 0)
+                or state.get("removeBtnCount", 0) > before_media_state.get("removeBtnCount", 0)
+                or (
+                    state.get("signature", "") != before_media_state.get("signature", "")
+                    and state.get("signature", "") != ""
+                )
+            )
+            if not grew:
+                return False
+            if state.get("spinnerCount", 0) > 0:
+                return False
+            return True
 
         async def _wait_for_uploaded_media(timeout_ms: int) -> bool:
             deadline = time.time() + max(0.0, float(timeout_ms) / 1000.0)
             while True:
-                media = await self._find_first_visible(
-                    [self.PROMPT_MEDIA_CONTAINER_SELECTOR],
-                    timeout_ms=0,
-                )
-                if media is not None:
-                    return True
+                if await _new_media_settled():
+                    await asyncio.sleep(0.2)
+                    if await _new_media_settled():
+                        return True
                 if time.time() >= deadline:
                     return False
                 await asyncio.sleep(0.1)
-
-        async def _wait_for_upload_ack_dialog(timeout_ms: int) -> bool:
-            dialog = await self._find_first_visible(
-                [self.UPLOAD_ACK_DIALOG_TITLE_SELECTOR],
-                timeout_ms=timeout_ms,
-            )
-            return dialog is not None
 
         async def _find_upload_file_input(timeout_ms: int = 0):
             deadline = time.time() + max(0.0, float(timeout_ms) / 1000.0)
@@ -3540,6 +3782,7 @@ class AIStudioDriver(BaseDriver):
                 await asyncio.sleep(0.1)
 
         async def _trigger_picker_upload(chooser_files_value: Any) -> bool:
+            await self._dismiss_transient_overlays()
             add_media_button = await self._find_first_visible(
                 self.ADD_MEDIA_BUTTON_SELECTORS,
                 timeout_ms=8000,
@@ -3575,8 +3818,13 @@ class AIStudioDriver(BaseDriver):
 
             if file_input is not None:
                 try:
+                    try:
+                        await file_input.evaluate("el => { try { el.value = ''; } catch (e) {} }")
+                    except Exception:
+                        pass
                     await file_input.set_input_files(chooser_files_value)
-                    await self._ui_settle_pause(0.4)
+                    await _dismiss_media_menu_if_open()
+                    await self._ui_settle_pause(0.35)
                     return True
                 except Exception as e:
                     Logger.debug(
@@ -3639,14 +3887,20 @@ class AIStudioDriver(BaseDriver):
 
                 chooser = await fc_info.value
                 await chooser.set_files(chooser_files_value)
-                await self._ui_settle_pause(0.4)
+                await _dismiss_media_menu_if_open()
+                await self._ui_settle_pause(0.35)
                 return True
             except Exception as e:
                 file_input = await _find_upload_file_input(timeout_ms=1000)
                 if file_input is not None:
                     try:
+                        try:
+                            await file_input.evaluate("el => { try { el.value = ''; } catch (e) {} }")
+                        except Exception:
+                            pass
                         await file_input.set_input_files(chooser_files_value)
-                        await self._ui_settle_pause(0.4)
+                        await _dismiss_media_menu_if_open()
+                        await self._ui_settle_pause(0.35)
                         return True
                     except Exception:
                         pass
@@ -3699,12 +3953,10 @@ class AIStudioDriver(BaseDriver):
             upload_deadline = time.time() + max(0.0, float(upload_timeout_ms) / 1000.0)
 
             while True:
-                media = await self._find_first_visible(
-                    [self.PROMPT_MEDIA_CONTAINER_SELECTOR],
-                    timeout_ms=0,
-                )
-                if media is not None:
-                    return
+                if await _new_media_settled():
+                    await asyncio.sleep(0.2)
+                    if await _new_media_settled():
+                        return
 
                 dialog = await self._find_first_visible(
                     [self.UPLOAD_ACK_DIALOG_CONTAINER_SELECTOR, self.UPLOAD_ACK_DIALOG_TITLE_SELECTOR],
@@ -3755,12 +4007,13 @@ class AIStudioDriver(BaseDriver):
                     "Google AI Studio: upload acknowledgement flow finished, but the file still did not appear. "
                     "Retrying the picker once..."
                 )
+                before_media_state = await self._read_prompt_media_state()
                 if not await _trigger_picker_upload(chooser_files):
                     raise RuntimeError("Google AI Studio retry upload could not reopen the file picker.")
 
             if not await _wait_for_uploaded_media(timeout_ms=upload_timeout_ms):
                 raise RuntimeError(
-                    "Google AI Studio file upload did not complete (prompt-media-container not found)."
+                    "Google AI Studio file upload did not complete (new prompt-media chip not detected)."
                 )
         except Exception as e:
             Logger.warning(f"Google AI Studio: file upload failed: {e}")
@@ -5822,7 +6075,41 @@ class AIStudioDriver(BaseDriver):
         async def _prepare_formatted_prompt_for_send(
             settings: Dict[str, Any],
             formatted_message: str,
+            *,
+            media_parts: list[dict[str, Any]] | None = None,
         ) -> tuple[str | None, int | None]:
+            if media_parts:
+                text_idx = 0
+                image_idx = 0
+                total_parts = len(media_parts)
+                Logger.info(
+                    f"Google AI Studio: uploading {total_parts} interleaved prompt/media part(s)..."
+                )
+                for idx, part in enumerate(media_parts, start=1):
+                    kind = str(part.get("kind") or "")
+                    try:
+                        if kind == "text":
+                            text_idx += 1
+                            payload = self._materialize_media_part_payload(part, part_index=text_idx)
+                        else:
+                            image_idx += 1
+                            payload = await self._materialize_media_part_payload_async(
+                                part, part_index=image_idx
+                            )
+                        Logger.debug(
+                            f"Google AI Studio: uploading part {idx}/{total_parts} ({payload.get('name')})..."
+                        )
+                        await self.upload_file(payload)
+                    except Exception as e:
+                        return f"Google AI Studio upload failed on part {idx}/{total_parts}: {e}", None
+                    await self._ui_settle_pause(0.28)
+
+                text_file_message = str(settings.get("text_file_message") or "")
+                if text_file_message.strip():
+                    await self.enter_message(text_file_message)
+                    await self._ui_settle_pause(0.1)
+                return None, int(settings.get("file_upload_timeout", 20))
+
             if bool(settings.get("send_as_text_file")):
                 file_payload = build_prompt_text_file_payload(formatted_message)
                 try:
@@ -5844,6 +6131,7 @@ class AIStudioDriver(BaseDriver):
             *,
             formatted_message: str,
             system_prompt_text: str,
+            media_parts: list[dict[str, Any]] | None = None,
         ) -> str | None:
             _reset_attempt_state()
             preflight_consumed = False
@@ -5866,6 +6154,7 @@ class AIStudioDriver(BaseDriver):
             prepare_error, send_timeout = await _prepare_formatted_prompt_for_send(
                 effective_settings,
                 formatted_message,
+                media_parts=media_parts,
             )
             if prepare_error:
                 return prepare_error
@@ -5926,6 +6215,7 @@ class AIStudioDriver(BaseDriver):
             *,
             formatted_message: str,
             system_prompt_text: str,
+            media_parts: list[dict[str, Any]] | None = None,
         ) -> str | None:
             savior_settings = _build_caars_savior_settings()
             _reset_attempt_state()
@@ -5952,6 +6242,7 @@ class AIStudioDriver(BaseDriver):
             prepare_error, send_timeout = await _prepare_formatted_prompt_for_send(
                 savior_settings,
                 formatted_message,
+                media_parts=media_parts,
             )
             if prepare_error:
                 return prepare_error
@@ -6664,7 +6955,9 @@ class AIStudioDriver(BaseDriver):
                 route_handlers_registered = True
                 Logger.info("Google AI Studio Request Capture Mode: Replay.")
 
-            formatted_message, system_prompt_text = self._prepare_prompt_payload(message_for_formatting)
+            formatted_message, system_prompt_text, prompt_media_parts = (
+                self._prepare_prompt_payload_and_parts(message_for_formatting)
+            )
             aistudio_extra_prompt_texts: Dict[str, str] = {}
             text_file_message = str(effective_settings.get("text_file_message") or "")
             if text_file_message.strip():
@@ -6683,6 +6976,7 @@ class AIStudioDriver(BaseDriver):
                     "url_context_enabled": bool(effective_settings.get("url_context_enabled")),
                     "use_system_prompt_field": bool(effective_settings.get("use_system_prompt_field")),
                     "send_as_text_file": bool(effective_settings.get("send_as_text_file")),
+                    "media_part_count": len(prompt_media_parts or []),
                     "anti_censorship": bool(effective_settings.get("anti_censorship")),
                     "retry_half_responses": bool(effective_settings.get("retry_half_responses")),
                     "caars_enabled": bool(effective_settings.get("caars_enabled")),
@@ -6718,6 +7012,7 @@ class AIStudioDriver(BaseDriver):
                 setup_error = await _run_caars_savior_prelude(
                     formatted_message=formatted_message,
                     system_prompt_text=system_prompt_text,
+                    media_parts=prompt_media_parts,
                 )
                 if setup_error:
                     yield f"data: {json.dumps({'error': setup_error})}\n\n"
@@ -6745,6 +7040,7 @@ class AIStudioDriver(BaseDriver):
                     setup_error = await _start_new_chat_attempt(
                         formatted_message=formatted_message,
                         system_prompt_text=system_prompt_text,
+                        media_parts=prompt_media_parts,
                     )
 
                 if setup_error:
@@ -6921,6 +7217,7 @@ class AIStudioDriver(BaseDriver):
                     retry_error = await _start_new_chat_attempt(
                         formatted_message=formatted_message,
                         system_prompt_text=system_prompt_text,
+                        media_parts=prompt_media_parts,
                     )
                     if retry_error:
                         final_error_message = retry_error
