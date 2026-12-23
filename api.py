@@ -188,6 +188,8 @@ def _payload_has_meaningful_content(payload: dict) -> bool:
                 val = delta.get(field)
                 if isinstance(val, str) and val.strip():
                     return True
+            if isinstance(delta.get("tool_calls"), list) and delta["tool_calls"]:
+                return True
 
         # Non-streaming responses can carry content in 'message'
         message = choice0.get("message")
@@ -196,6 +198,8 @@ def _payload_has_meaningful_content(payload: dict) -> bool:
                 val = message.get(field)
                 if isinstance(val, str) and val.strip():
                     return True
+            if isinstance(message.get("tool_calls"), list) and message["tool_calls"]:
+                return True
     except Exception:
         return False
 
@@ -288,8 +292,10 @@ class _ApiCorsMiddleware:
 
 class Message(BaseModel):
     role: str
-    content: str
+    content: Optional[Any] = ""
     name: Optional[str] = None
+    tool_calls: Optional[List[Any]] = None
+    tool_call_id: Optional[str] = None
 
 class ChatCompletionRequest(BaseModel):
     messages: List[Message]
@@ -300,6 +306,9 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: Optional[int] = None
     reasoning_effort: Optional[Any] = None
     reasoning: Optional[Any] = None
+    tools: Optional[List[Any]] = None
+    tool_choice: Optional[Any] = None
+    stream_options: Optional[Dict[str, Any]] = None
     inference_provider: Optional[Any] = None
     huggingchat_inference_provider: Optional[Any] = None
     huggingchat_thinking_effort: Optional[Any] = None
@@ -606,6 +615,391 @@ class _ThinkTagReasoningExtractor:
             ],
         }
         return f"data: {json.dumps(chunk)}\n\n"
+
+
+def _request_allows_tools(request: Any) -> bool:
+    tools = getattr(request, "tools", None)
+    if not isinstance(tools, list) or not tools:
+        return False
+    tool_choice = getattr(request, "tool_choice", None)
+    if isinstance(tool_choice, str) and tool_choice.strip().lower() == "none":
+        return False
+    return True
+
+
+def _build_xml_tools_instruction(tools: Optional[List[Any]], tool_choice: Any = None) -> str:
+    if not isinstance(tools, list) or not tools:
+        return ""
+    if isinstance(tool_choice, str) and tool_choice.strip().lower() == "none":
+        return ""
+
+    tool_defs: list[dict[str, Any]] = []
+    for item in tools:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if ("function" in item or item.get("type") == "function") else item
+        if not isinstance(fn, dict) or not fn.get("name"):
+            continue
+        entry: dict[str, Any] = {"name": str(fn["name"])}
+        if fn.get("description"):
+            entry["description"] = str(fn["description"])
+        if fn.get("parameters") is not None:
+            entry["parameters"] = fn["parameters"]
+        tool_defs.append(entry)
+
+    if not tool_defs:
+        return ""
+
+    choice_rule = ""
+    if isinstance(tool_choice, str) and tool_choice.strip().lower() == "required":
+        choice_rule = "\n- You MUST invoke at least one tool from <tools> in this response."
+    elif isinstance(tool_choice, dict):
+        fn_obj = tool_choice.get("function")
+        forced_name = fn_obj.get("name") if isinstance(fn_obj, dict) else tool_choice.get("name")
+        if forced_name:
+            choice_rule = f'\n- You MUST invoke the "{forced_name}" tool in this response.'
+
+    serialized_tools = "\n".join(
+        json.dumps(t, ensure_ascii=False, separators=(",", ":")) for t in tool_defs
+    )
+
+    return (
+        "You have access to the following functions/tools:\n"
+        "<tools>\n"
+        f"{serialized_tools}\n"
+        "</tools>\n\n"
+        "Tool calling rules:\n"
+        "- Only call a tool when needed; otherwise reply normally.\n"
+        "- To call a tool, output a <tool_call> block containing a single valid JSON object "
+        'with "name" and "arguments" keys:\n'
+        "<tool_call>\n"
+        '{"name": "tool_name", "arguments": {"arg": "value"}}\n'
+        "</tool_call>\n"
+        "- Do NOT wrap <tool_call>...</tool_call> in markdown code fences.\n"
+        "- If you emit one or more <tool_call> blocks, STOP immediately after the last </tool_call>. "
+        "Do NOT guess or narrate the tool result; wait for <tool_response> in the next turn."
+        f"{choice_rule}"
+    )
+
+
+def _prepare_chat_messages_with_tools(request: ChatCompletionRequest) -> list[Any]:
+    messages = list(getattr(request, "messages", None) or [])
+    tools_block = _build_xml_tools_instruction(
+        getattr(request, "tools", None),
+        getattr(request, "tool_choice", None),
+    )
+    if not tools_block:
+        return messages
+
+    insert_at = 0
+    for msg in messages:
+        role = str(getattr(msg, "role", "") or "").strip().lower()
+        if role != "system":
+            break
+        insert_at += 1
+
+    tools_msg = {"role": "system", "content": tools_block}
+    return messages[:insert_at] + [tools_msg] + messages[insert_at:]
+
+
+class _ToolCallTagExtractor:
+    """Parse <tool_call>...</tool_call> blocks out of delta.content into OpenAI tool_calls."""
+
+    OPEN_TAG = "<tool_call>"
+    CLOSE_TAG = "</tool_call>"
+
+    def __init__(self, *, default_model: str = "") -> None:
+        self._last_model = default_model
+        self._pending = ""
+        self._in_tool_call = False
+        self._suppress_trailing = False
+        self._next_tool_index = 0
+        self._emitted_tool_calls = False
+        self._emitted_role = False
+        self._emitted_finish = False
+
+    @staticmethod
+    def _find_tag_ci(text: str, tag: str) -> int:
+        return text.lower().find(tag.lower())
+
+    @staticmethod
+    def _trailing_tag_prefix_len(text: str, tag: str) -> int:
+        lower_text = text.lower()
+        lower_tag = tag.lower()
+        max_len = min(len(text), len(tag) - 1)
+        for length in range(max_len, 0, -1):
+            if lower_text.endswith(lower_tag[:length]):
+                return length
+        return 0
+
+    @staticmethod
+    def _parse_tool_call_body(raw_body: str) -> tuple[str, str] | None:
+        cleaned = str(raw_body or "").strip()
+        if not cleaned:
+            return None
+
+        fence_match = re.match(r"^```[a-zA-Z0-9_-]*\s*\n?(.*?)\n?```$", cleaned, flags=re.DOTALL)
+        if fence_match:
+            cleaned = fence_match.group(1).strip()
+
+        parsed: Any = None
+        candidates = [cleaned]
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            sliced = cleaned[start : end + 1]
+            candidates.append(sliced)
+            candidates.append(re.sub(r",\s*([}\]])", r"\1", sliced))
+
+        for candidate in candidates:
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    break
+            except Exception:
+                parsed = None
+
+        if not isinstance(parsed, dict):
+            return None
+
+        name = str(parsed.get("name") or "").strip()
+        if not name:
+            return None
+
+        args = parsed["arguments"] if "arguments" in parsed else parsed.get("parameters", {})
+        if args is None:
+            args_str = "{}"
+        elif isinstance(args, str):
+            try:
+                json.loads(args)
+                args_str = args
+            except Exception:
+                args_str = json.dumps({"raw": args}, ensure_ascii=False)
+        else:
+            args_str = json.dumps(args, ensure_ascii=False)
+
+        return name, args_str
+
+    def _feed_text(self, text: str) -> tuple[str, list[tuple[str, str]]]:
+        self._pending += text
+        text_parts: list[str] = []
+        tool_calls_out: list[tuple[str, str]] = []
+
+        while self._pending:
+            if not self._in_tool_call:
+                idx = self._find_tag_ci(self._pending, self.OPEN_TAG)
+                if idx != -1:
+                    if idx > 0 and not self._suppress_trailing:
+                        text_parts.append(self._pending[:idx])
+                    self._pending = self._pending[idx + len(self.OPEN_TAG) :]
+                    self._in_tool_call = True
+                    continue
+
+                hold = self._trailing_tag_prefix_len(self._pending, self.OPEN_TAG)
+                emit_len = len(self._pending) - hold
+                if emit_len > 0:
+                    if not self._suppress_trailing:
+                        text_parts.append(self._pending[:emit_len])
+                    self._pending = self._pending[emit_len:]
+                break
+
+            idx = self._find_tag_ci(self._pending, self.CLOSE_TAG)
+            if idx != -1:
+                raw_body = self._pending[:idx]
+                self._pending = self._pending[idx + len(self.CLOSE_TAG) :]
+                self._in_tool_call = False
+                parsed_call = self._parse_tool_call_body(raw_body)
+                if parsed_call is not None:
+                    tool_calls_out.append(parsed_call)
+                    self._suppress_trailing = True
+                elif not self._suppress_trailing:
+                    text_parts.append(f"{self.OPEN_TAG}{raw_body}{self.CLOSE_TAG}")
+                continue
+
+            break
+
+        return "".join(text_parts), tool_calls_out
+
+    def _flush_pending(self) -> tuple[str, list[tuple[str, str]]]:
+        if not self._pending:
+            self._in_tool_call = False
+            return "", []
+
+        leftover = self._pending
+        self._pending = ""
+        if self._in_tool_call:
+            self._in_tool_call = False
+            parsed_call = self._parse_tool_call_body(leftover)
+            if parsed_call is not None:
+                self._suppress_trailing = True
+                return "", [parsed_call]
+            if not self._suppress_trailing:
+                return f"{self.OPEN_TAG}{leftover}", []
+            return "", []
+
+        if not self._suppress_trailing:
+            return leftover, []
+        return "", []
+
+    def _make_chunk(
+        self,
+        delta: dict[str, Any],
+        *,
+        finish_reason: str | None = None,
+        base: dict | None = None,
+    ) -> dict:
+        if base is not None:
+            return {
+                "id": base.get("id", "chatcmpl-custom"),
+                "object": base.get("object", "chat.completion.chunk"),
+                "created": base.get("created", int(time.time())),
+                "model": self._last_model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+            }
+        return {
+            "id": "chatcmpl-custom",
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": self._last_model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        }
+
+    def _emit_calls_and_text(
+        self,
+        plain_text: str,
+        tool_calls: list[tuple[str, str]],
+        *,
+        base: dict | None = None,
+    ) -> list[dict]:
+        out: list[dict] = []
+        if plain_text:
+            self._emitted_role = True
+            out.append(self._make_chunk({"content": plain_text}, base=base))
+
+        for name, args_str in tool_calls:
+            idx = self._next_tool_index
+            self._next_tool_index += 1
+            self._emitted_tool_calls = True
+            tc_obj = {
+                "index": idx,
+                "id": f"call_{secrets.token_hex(12)}",
+                "type": "function",
+                "function": {"name": name, "arguments": args_str},
+            }
+            if not self._emitted_role:
+                self._emitted_role = True
+                delta = {"role": "assistant", "content": None, "tool_calls": [tc_obj]}
+            else:
+                delta = {"tool_calls": [tc_obj]}
+            out.append(self._make_chunk(delta, base=base))
+
+        return out
+
+    def transform_parsed_chunks(self, parsed: dict) -> list[dict]:
+        if "error" in parsed:
+            return [parsed]
+
+        model = parsed.get("model")
+        if isinstance(model, str) and model:
+            self._last_model = model
+
+        choices = parsed.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return [parsed]
+
+        choice0 = choices[0]
+        if not isinstance(choice0, dict):
+            return [parsed]
+
+        delta = choice0.get("delta")
+        finish_reason = choice0.get("finish_reason")
+        if not isinstance(delta, dict):
+            return [parsed]
+
+        if isinstance(delta.get("tool_calls"), list) and delta["tool_calls"]:
+            return [parsed]
+
+        out: list[dict] = []
+        reasoning = delta.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            self._emitted_role = True
+            out.append(self._make_chunk({"reasoning_content": reasoning}, base=parsed))
+
+        raw_content = delta.get("content")
+        if isinstance(raw_content, str) and raw_content:
+            plain_text, tool_calls = self._feed_text(raw_content)
+            out.extend(self._emit_calls_and_text(plain_text, tool_calls, base=parsed))
+
+        if finish_reason is not None:
+            rem_text, rem_calls = self._flush_pending()
+            out.extend(self._emit_calls_and_text(rem_text, rem_calls, base=parsed))
+            effective_finish = (
+                "tool_calls"
+                if (self._emitted_tool_calls and finish_reason == "stop")
+                else finish_reason
+            )
+            self._emitted_finish = True
+            out.append(self._make_chunk({}, finish_reason=effective_finish, base=parsed))
+
+        return out
+
+    def flush_chunks(self) -> list[dict]:
+        rem_text, rem_calls = self._flush_pending()
+        out = self._emit_calls_and_text(rem_text, rem_calls)
+        if self._emitted_tool_calls and not self._emitted_finish:
+            self._emitted_finish = True
+            out.append(self._make_chunk({}, finish_reason="tool_calls"))
+        return out
+
+
+class _ChatStreamTransformer:
+    def __init__(self, *, default_model: str = "", enable_tools: bool = False) -> None:
+        self.reasoning = _ThinkTagReasoningExtractor(default_model=default_model)
+        self.tools = _ToolCallTagExtractor(default_model=default_model) if enable_tools else None
+
+    def transform_parsed_chunks(self, parsed: dict) -> list[dict]:
+        step1 = self.reasoning.transform_parsed_chunk(parsed)
+        if step1 is None:
+            return []
+        if self.tools is None:
+            return [step1]
+        return self.tools.transform_parsed_chunks(step1)
+
+    def transform_sse_chunk(self, parsed: dict) -> str | None:
+        chunks = self.transform_parsed_chunks(parsed)
+        if not chunks:
+            return None
+        return "".join(f"data: {json.dumps(c)}\n\n" for c in chunks)
+
+    def flush_chunks(self) -> list[dict]:
+        out: list[dict] = []
+        rem_reasoning, rem_content = self.reasoning.flush()
+        if rem_reasoning or rem_content:
+            delta: dict[str, str] = {}
+            if rem_reasoning:
+                delta["reasoning_content"] = rem_reasoning
+            if rem_content:
+                delta["content"] = rem_content
+            flushed = {
+                "id": "chatcmpl-custom",
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": self.reasoning._last_model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+            }
+            if self.tools is not None:
+                out.extend(self.tools.transform_parsed_chunks(flushed))
+            else:
+                out.append(flushed)
+        if self.tools is not None:
+            out.extend(self.tools.flush_chunks())
+        return out
+
+    def flush_sse(self) -> str | None:
+        chunks = self.flush_chunks()
+        if not chunks:
+            return None
+        return "".join(f"data: {json.dumps(c)}\n\n" for c in chunks)
 
 
 def _normalize_reasoning_effort(value: Any) -> str:
@@ -1762,7 +2156,7 @@ class API:
             if request_type == "text":
                 prompt = _normalize_text_completion_prompt(getattr(request, "prompt", ""))
                 return format_request_messages(cfg, prompt)
-            return format_request_messages(cfg, getattr(request, "messages", []))
+            return format_request_messages(cfg, _prepare_chat_messages_with_tools(request))
         except Exception as exc:
             Logger.warning(f"Dry Run Mode: failed to format captured request: {exc}")
             return f"Failed to format request: {exc}"
@@ -1934,15 +2328,19 @@ class API:
                     headers={"Retry-After": "1"},
                 ) from exc
             
+            transformer = _ChatStreamTransformer(
+                default_model=request.model,
+                enable_tools=_request_allows_tools(request),
+            )
+
             if request.stream:
-                reasoning_extractor = _ThinkTagReasoningExtractor(default_model=request.model)
                 return StreamingResponse(
                     self.stream_generator(
                         response_queue,
                         abort_event,
                         raw_request,
-                        chunk_transform=reasoning_extractor.transform_sse_chunk,
-                        flush_transform=reasoning_extractor.flush_sse,
+                        chunk_transform=transformer.transform_sse_chunk,
+                        flush_transform=transformer.flush_sse,
                     ),
                     media_type="text/event-stream",
                     headers={
@@ -1953,13 +2351,50 @@ class API:
                 )
             else:
                 # Accumulate response for non-streaming
-                reasoning_extractor = _ThinkTagReasoningExtractor(default_model=request.model)
                 reasoning_parts: list[str] = []
                 content_parts: list[str] = []
+                tool_calls_by_index: dict[int, dict[str, Any]] = {}
                 finish_reason = None
                 error_message: str | None = None
                 usage: dict | None = None
-                
+
+                def _consume_transformed(transformed: dict) -> None:
+                    nonlocal finish_reason
+                    choices = transformed.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        return
+                    choice0 = choices[0] if isinstance(choices[0], dict) else {}
+                    delta = choice0.get("delta") if isinstance(choice0, dict) else {}
+                    if isinstance(delta, dict):
+                        reasoning = delta.get("reasoning_content")
+                        if isinstance(reasoning, str) and reasoning:
+                            reasoning_parts.append(reasoning)
+                        content = delta.get("content")
+                        if isinstance(content, str) and content:
+                            content_parts.append(content)
+                        delta_tcs = delta.get("tool_calls")
+                        if isinstance(delta_tcs, list):
+                            for tc in delta_tcs:
+                                if not isinstance(tc, dict):
+                                    continue
+                                idx = int(tc.get("index", 0) or 0)
+                                entry = tool_calls_by_index.setdefault(
+                                    idx,
+                                    {"id": "", "type": "function", "name": "", "arguments": ""},
+                                )
+                                if tc.get("id"):
+                                    entry["id"] = str(tc["id"])
+                                if tc.get("type"):
+                                    entry["type"] = str(tc["type"])
+                                fn = tc.get("function")
+                                if isinstance(fn, dict):
+                                    if fn.get("name"):
+                                        entry["name"] += str(fn["name"])
+                                    if fn.get("arguments"):
+                                        entry["arguments"] += str(fn["arguments"])
+                    if isinstance(choice0, dict) and choice0.get("finish_reason") is not None:
+                        finish_reason = choice0.get("finish_reason")
+
                 while True:
                     chunk_str = await self._next_chunk_or_disconnect(response_queue, abort_event, raw_request)
                     if chunk_str is _CLIENT_GONE:
@@ -1980,40 +2415,30 @@ class API:
                     if isinstance(parsed.get("usage"), dict):
                         usage = parsed.get("usage")
 
-                    transformed = reasoning_extractor.transform_parsed_chunk(parsed)
-                    if not transformed:
-                        continue
+                    for transformed in transformer.transform_parsed_chunks(parsed):
+                        _consume_transformed(transformed)
 
-                    choices = transformed.get("choices")
-                    if isinstance(choices, list) and choices:
-                        choice0 = choices[0] if isinstance(choices[0], dict) else {}
-                        delta = choice0.get("delta") if isinstance(choice0, dict) else {}
-                        if isinstance(delta, dict):
-                            reasoning = delta.get("reasoning_content")
-                            if isinstance(reasoning, str) and reasoning:
-                                reasoning_parts.append(reasoning)
-                            content = delta.get("content")
-                            if isinstance(content, str) and content:
-                                content_parts.append(content)
-                        if isinstance(choice0, dict):
-                            finish_reason = choice0.get("finish_reason")
-
-                rem_reasoning, rem_content = reasoning_extractor.flush()
-                if rem_reasoning:
-                    reasoning_parts.append(rem_reasoning)
-                if rem_content:
-                    content_parts.append(rem_content)
+                for flushed in transformer.flush_chunks():
+                    _consume_transformed(flushed)
 
                 full_reasoning = "".join(reasoning_parts)
                 full_content = "".join(content_parts)
-                
+                collected_tool_calls = [
+                    {
+                        "id": item["id"] or f"call_{secrets.token_hex(12)}",
+                        "type": item["type"] or "function",
+                        "function": {"name": item["name"], "arguments": item["arguments"]},
+                    }
+                    for _idx, item in sorted(tool_calls_by_index.items())
+                ]
+
                 if error_message:
                     abort_event.set()
                     self._request_abort_for_abort_event(abort_event)
 
                     # Prefer returning partial content for non-streaming clients if we already have
                     # meaningful output (i.e., avoid losing all progress)
-                    if content_parts or reasoning_parts:
+                    if content_parts or reasoning_parts or collected_tool_calls:
                         if _is_terminal_partial_error(error_message):
                             raise HTTPException(status_code=500, detail=error_message)
                         Logger.warning(
@@ -2025,10 +2450,12 @@ class API:
 
                 message_obj: dict[str, Any] = {
                     "role": "assistant",
-                    "content": full_content,
+                    "content": full_content if (full_content or not collected_tool_calls) else None,
                 }
                 if full_reasoning:
                     message_obj["reasoning_content"] = full_reasoning
+                if collected_tool_calls:
+                    message_obj["tool_calls"] = collected_tool_calls
 
                 return {
                     "id": "chatcmpl-custom",
@@ -2039,7 +2466,7 @@ class API:
                         {
                             "index": 0,
                             "message": message_obj,
-                            "finish_reason": finish_reason or "stop"
+                            "finish_reason": "tool_calls" if collected_tool_calls else (finish_reason or "stop"),
                         }
                     ],
                     "usage": _normalize_usage_object(usage),
@@ -2418,7 +2845,7 @@ class API:
                 emitted_content_parts: list[str] = []
                 emitted_reasoning_parts: list[str] = []
                 driver_message: Any = (
-                    request.messages
+                    _prepare_chat_messages_with_tools(request)
                     if request_type == "chat"
                     else _normalize_text_completion_prompt(request.prompt)
                 )

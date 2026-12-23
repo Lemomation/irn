@@ -640,6 +640,52 @@ def write_clean_regeneration_state(
     )
 
 
+def _format_message_content_with_tools(msg: Any) -> str:
+    raw_content = _get_message_field(msg, "content", "")
+    text = _extract_content_text_for_tokens(raw_content)
+
+    role = _coerce_role(msg).strip().lower()
+    tool_calls = _get_message_field(msg, "tool_calls")
+    if role == "assistant" and isinstance(tool_calls, list) and tool_calls:
+        tc_blocks: list[str] = []
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            raw_args = fn.get("arguments", "{}")
+            parsed_args: Any = raw_args
+            if isinstance(raw_args, str):
+                try:
+                    parsed_args = json.loads(raw_args)
+                except Exception:
+                    parsed_args = raw_args
+            elif raw_args is None:
+                parsed_args = {}
+            payload = {"name": name, "arguments": parsed_args}
+            tc_blocks.append(
+                f"<tool_call>\n{json.dumps(payload, ensure_ascii=False)}\n</tool_call>"
+            )
+        if tc_blocks:
+            joined_blocks = "\n".join(tc_blocks)
+            text = f"{text}\n{joined_blocks}".strip() if text.strip() else joined_blocks
+
+    if role == "tool":
+        tool_name = str(_get_message_field(msg, "name", "") or "").strip()
+        call_id = str(_get_message_field(msg, "tool_call_id", "") or "").strip()
+        header_parts: list[str] = []
+        if tool_name:
+            header_parts.append(f'name="{tool_name}"')
+        if call_id:
+            header_parts.append(f'call_id="{call_id}"')
+        attrs = (" " + " ".join(header_parts)) if header_parts else ""
+        return f"<tool_response{attrs}>\n{text}\n</tool_response>"
+
+    return text
+
+
 def format_messages(config_manager: Any, messages: Union[str, List[Any]]) -> str:
     """Render messages through the configurable formatting pipeline.
 
@@ -658,7 +704,7 @@ def format_messages(config_manager: Any, messages: Union[str, List[Any]]) -> str
             formatted_parts = []
             for msg in messages:
                 role = _get_message_field(msg, "role", "")
-                content = _get_message_field(msg, "content", "")
+                content = _format_message_content_with_tools(msg)
                 formatted_parts.append(f"{role}: {content}")
             return "\n".join(formatted_parts)
         return messages
@@ -675,7 +721,7 @@ def format_messages(config_manager: Any, messages: Union[str, List[Any]]) -> str
         use_msg_objects = bool(config_manager.get_setting("formatting", "enable_msg_objects"))
         for msg in messages:
             role_raw = _get_message_field(msg, "role", "")
-            content = _get_message_field(msg, "content", "")
+            content = _format_message_content_with_tools(msg)
             msg_name = _get_message_name(msg) if use_msg_objects else None
 
             display_role = "System"
@@ -686,6 +732,9 @@ def format_messages(config_manager: Any, messages: Union[str, List[Any]]) -> str
             elif role_raw == "assistant":
                 display_role = "Character"
                 display_name = msg_name if msg_name else char_name
+            elif role_raw == "tool":
+                display_role = "Tool"
+                display_name = msg_name if msg_name else "Tool"
 
             part = (
                 str(template)
