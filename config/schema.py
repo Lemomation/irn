@@ -84,6 +84,7 @@ MOONSHOT_REGION_CN = "cn"
 MOONSHOT_MODEL_AUTO_LABEL = "Auto (Thinking toggle)"
 MOONSHOT_MODEL_OPTIONS = [
     MOONSHOT_MODEL_AUTO_LABEL,
+    "K3.2 Flash",
     "K3.1 Pro",
     "K2.8 Preview",
     "Instant",

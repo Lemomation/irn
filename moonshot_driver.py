@@ -145,6 +145,7 @@ class MoonshotDriver(BaseDriver):
             return True
         return False
 
+    MODEL_K32_FLASH = "K3.2 Flash"
     MODEL_K31_PRO = "K3.1 Pro"
     MODEL_K28_PREVIEW = "K2.8 Preview"
     MODEL_INSTANT = "Instant"
@@ -172,6 +173,10 @@ class MoonshotDriver(BaseDriver):
         "thinking": ("k3.1 pro", "k3.1", "thinking", "k2.6 thinking"),
         "k2.6 thinking": ("k3.1 pro", "k3.1", "thinking", "k2.6 thinking"),
         "kimi thinking": ("k3.1 pro", "k3.1", "thinking", "k2.6 thinking"),
+        "k3.2 flash": ("k3.2 flash", "k3.2", "k3-2-flash", "k3-2", "k3d2-flash", "k3d2", "kimi k3.2 flash", "kimi k3.2"),
+        "k3.2": ("k3.2 flash", "k3.2", "k3-2-flash", "k3-2", "k3d2-flash", "k3d2", "kimi k3.2 flash", "kimi k3.2"),
+        "kimi k3.2 flash": ("k3.2 flash", "k3.2", "k3-2-flash", "k3-2", "k3d2-flash", "k3d2", "kimi k3.2 flash", "kimi k3.2"),
+        "kimi k3.2": ("k3.2 flash", "k3.2", "k3-2-flash", "k3-2", "k3d2-flash", "k3d2", "kimi k3.2 flash", "kimi k3.2"),
         "k3.1 pro": ("k3.1 pro", "k3.1", "k3-1-pro", "k3-1", "k3d1-agent", "k3d1", "kimi k3.1 pro"),
         "k3.1": ("k3.1 pro", "k3.1", "k3-1-pro", "k3-1", "k3d1-agent", "k3d1", "kimi k3.1 pro"),
         "kimi k3.1 pro": ("k3.1 pro", "k3.1", "k3-1-pro", "k3-1", "k3d1-agent", "k3d1", "kimi k3.1 pro"),
@@ -1523,6 +1528,7 @@ class MoonshotDriver(BaseDriver):
 
     def api_real_model_labels(self) -> list[str]:
         return [
+            self.MODEL_K32_FLASH,
             self.MODEL_K31_PRO,
             self.MODEL_K28_PREVIEW,
             self.MODEL_INSTANT,
@@ -3784,7 +3790,7 @@ class MoonshotDriver(BaseDriver):
     def _model_has_search_control(cls, ui_model_label: str) -> bool:
         """K3-family legacy models don't render the search control in Kimi's composer."""
         norm = cls._normalize_text(ui_model_label)
-        if "k3.1" in norm or "k3-1" in norm:
+        if any(tag in norm for tag in ("k3.2", "k3-2", "k3d2", "k3.1", "k3-1", "k3d1")):
             return True
         return not ("k3" in norm or "swarm" in norm)
 

@@ -79,6 +79,7 @@ Selects a specific entry in Kimi's model picker:
 | Option | Picker entry | Description |
 |--------|--------------|-------------|
 | **Auto (Thinking toggle)** | No fixed selection | The Enable Thinking toggle switches between Instant and K3.1 Pro |
+| **K3.2 Flash** | `K3.2 Flash` | Cost-efficient everyday model with 1M context, reasoning, and coding support |
 | **K3.1 Pro** | `K3.1 Pro` | All-around flagship with upgraded coding and agentic capabilities |
 | **K2.8 Preview** | `K2.8 Preview` | Well-rounded and efficient for everyday tasks |
 | **Instant** | `Instant` | Fast chat with quick replies (thinking bypassed) |
@@ -90,7 +91,7 @@ An explicit model always wins over the Enable Thinking toggle: when one is selec
 
 :material-arrow-right: **Settings** -> **Provider Behavior** -> **Moonshot** -> **Thinking Level**
 
-Controls the reasoning effort for reasoning-capable models (`K3.1 Pro`, `K2.8 Preview`, `K3`):
+Controls the reasoning effort for reasoning-capable models (`K3.2 Flash`, `K3.1 Pro`, `K2.8 Preview`, `K3`):
 
 | Level | Description |
 |-------|-------------|
@@ -115,6 +116,7 @@ With Universal Model Names enabled (Providers in Parallel), Moonshot exposes per
 
 | API model ID | Picker target | Reasoning / Options |
 |--------------|---------------|---------------------|
+| `k3-2-flash-auto` / `k3-2-flash-reasoner` / `k3-2-flash-chat` | K3.2 Flash | Cost-efficient model; supports `-max`, `-high`, `-standard`, `-1m` suffixes |
 | `k3.1-pro-auto` / `k3.1-pro-reasoner` / `k3.1-pro-chat` | K3.1 Pro | Flagship model; supports `-max`, `-high`, `-standard`, `-1m` suffixes |
 | `k2.8-preview-auto` / `k2.8-preview-reasoner` / `k2.8-preview-chat` | K2.8 Preview | Efficient model; supports `-high`, `-standard`, `-1m` suffixes |
 | `instant-auto` / `instant-chat` / `instant-reasoner` | Instant | Fast chat; `-reasoner` switches to reasoning mode |
