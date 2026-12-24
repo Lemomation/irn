@@ -72,21 +72,31 @@ class _AiStudioJsonEventStreamParser:
         while self._pos < len(self._buffer) and self._buffer[self._pos] in " \r\n\t,":
             self._pos += 1
 
-    def _handle_xssi_prefix(self) -> bool:
+    def _handle_xssi_prefix(self) -> str:
         if self._xssi_handled:
-            return False
+            return "done"
 
         self._skip_trivia()
+        if self._pos >= len(self._buffer):
+            return "need_more"
+
         prefix = ")]}'"
-        if self._buffer[self._pos : self._pos + len(prefix)] != prefix:
+        remaining = self._buffer[self._pos :]
+        if len(remaining) < len(prefix):
+            if prefix.startswith(remaining):
+                return "need_more"
             self._xssi_handled = True
-            return False
+            return "done"
+
+        if not remaining.startswith(prefix):
+            self._xssi_handled = True
+            return "done"
 
         self._pos += len(prefix)
         while self._pos < len(self._buffer) and self._buffer[self._pos] in "\r\n":
             self._pos += 1
         self._xssi_handled = True
-        return True
+        return "consumed"
 
     def _maybe_compact(self) -> None:
         if self._pos <= 0:
@@ -101,8 +111,13 @@ class _AiStudioJsonEventStreamParser:
         out: list[Any] = []
 
         while True:
-            if self._handle_xssi_prefix():
+            xssi_status = self._handle_xssi_prefix()
+            if xssi_status == "consumed":
                 continue
+            if xssi_status == "need_more":
+                if not final:
+                    break
+                self._xssi_handled = True
 
             if not self._outer_started:
                 self._skip_trivia()
@@ -518,6 +533,7 @@ class AIStudioDriver(BaseDriver):
         "anti_censorship_replacement_message",
         "anti_censorship_continue_nudge",
         "retry_half_responses",
+        "retry_half_responses_invisible",
         "caars_enabled",
         "caars_savior_model",
         "temperature",
@@ -1875,6 +1891,12 @@ class AIStudioDriver(BaseDriver):
         retry_half_responses = bool(
             self.config_manager.get_setting("aistudio_behavior", "retry_half_responses")
         )
+        retry_half_responses_invisible = bool(
+            retry_half_responses
+            and self.config_manager.get_setting(
+                "aistudio_behavior", "retry_half_responses_invisible"
+            )
+        )
         anti_censorship_replacement_message = str(
             self.config_manager.get_setting(
                 "aistudio_behavior",
@@ -1985,6 +2007,7 @@ class AIStudioDriver(BaseDriver):
             "anti_censorship_replacement_message": anti_censorship_replacement_message,
             "anti_censorship_continue_nudge": anti_censorship_continue_nudge,
             "retry_half_responses": bool(retry_half_responses),
+            "retry_half_responses_invisible": bool(retry_half_responses_invisible),
             "caars_enabled": bool(caars_enabled),
             "caars_savior_model": caars_savior_model,
             "file_upload_timeout": int(file_upload_timeout),
@@ -5697,6 +5720,9 @@ class AIStudioDriver(BaseDriver):
                 settings.get("anti_censorship_continue_nudge") or "Continue."
             ),
             "retry_half_responses": bool(settings.get("retry_half_responses")),
+            "retry_half_responses_invisible": bool(
+                settings.get("retry_half_responses_invisible")
+            ),
             "caars_enabled": bool(settings.get("caars_enabled")),
             "caars_savior_model": str(settings.get("caars_savior_model") or ""),
             "temperature": (
@@ -5926,6 +5952,10 @@ class AIStudioDriver(BaseDriver):
         self.current_send_deepthink = bool(effective_settings["send_deepthink"])
         anti_censorship_enabled = bool(effective_settings.get("anti_censorship"))
         retry_half_responses_enabled = bool(effective_settings.get("retry_half_responses"))
+        retry_half_responses_invisible = bool(
+            retry_half_responses_enabled
+            and effective_settings.get("retry_half_responses_invisible")
+        )
         caars_enabled = bool(effective_settings.get("caars_enabled"))
         request_capture_mode = self._get_request_capture_mode()
         use_cdp_teeing = request_capture_mode == self.REQUEST_CAPTURE_MODE_CDP_TEEING
@@ -7017,6 +7047,9 @@ class AIStudioDriver(BaseDriver):
                     "media_part_count": len(prompt_media_parts or []),
                     "anti_censorship": bool(effective_settings.get("anti_censorship")),
                     "retry_half_responses": bool(effective_settings.get("retry_half_responses")),
+                    "retry_half_responses_invisible": bool(
+                        effective_settings.get("retry_half_responses_invisible")
+                    ),
                     "caars_enabled": bool(effective_settings.get("caars_enabled")),
                     "caars_savior_model": str(effective_settings.get("caars_savior_model") or ""),
                 },
@@ -7118,12 +7151,57 @@ class AIStudioDriver(BaseDriver):
             hard_censorship_seen = False
             continue_nudges_sent = 0
             half_response_retries = 0
+            client_thinking_open = False
+            pending_close_think_chunk: str | None = None
+            needs_think_separator = False
+            emit_thinking_active = False
+            attempt_answer_released = False
+            active_model_name = self.current_model or "aistudio-auto"
+
+            def _chunks_to_emit(chunk_item: str) -> List[str]:
+                nonlocal emit_thinking_active, client_thinking_open
+                nonlocal pending_close_think_chunk, needs_think_separator
+                nonlocal attempt_answer_released
+                chunk_content = _chunk_delta_content(chunk_item)
+                out: List[str] = []
+                if chunk_content == "<think>":
+                    emit_thinking_active = True
+                    if not client_thinking_open:
+                        client_thinking_open = True
+                        out.append(chunk_item)
+                    return out
+                if chunk_content == "</think>":
+                    emit_thinking_active = False
+                    if client_thinking_open:
+                        pending_close_think_chunk = chunk_item
+                    return out
+                if not chunk_content:
+                    return out
+                if emit_thinking_active:
+                    if needs_think_separator:
+                        needs_think_separator = False
+                        out.append(make_openai_delta_sse(active_model_name, "\n\n"))
+                    out.append(chunk_item)
+                    return out
+                if client_thinking_open:
+                    out.append(
+                        pending_close_think_chunk
+                        or make_openai_delta_sse(active_model_name, "</think>")
+                    )
+                    pending_close_think_chunk = None
+                    client_thinking_open = False
+                    needs_think_separator = False
+                attempt_answer_released = True
+                out.append(chunk_item)
+                return out
 
             while True:
                 attempt_items: List[Any] = []
                 attempt_buffered_chunks: List[str] = []
                 attempt_thinking_active = False
+                emit_thinking_active = False
                 attempt_stream_released = False
+                attempt_answer_released = False
                 async for item in self._iterate_response_queue(
                     response_queue,
                     abort_event=abort_event,
@@ -7143,7 +7221,7 @@ class AIStudioDriver(BaseDriver):
                             attempt_thinking_active = False
 
                         ready_to_release = bool(content)
-                        if retry_half_responses_enabled and (
+                        if retry_half_responses_invisible and (
                             attempt_thinking_active or content in ("<think>", "</think>")
                         ):
                             ready_to_release = False
@@ -7161,9 +7239,11 @@ class AIStudioDriver(BaseDriver):
                         if attempt_stream_released:
                             if attempt_buffered_chunks:
                                 for buffered_chunk in attempt_buffered_chunks:
-                                    yield buffered_chunk
+                                    for out_chunk in _chunks_to_emit(buffered_chunk):
+                                        yield out_chunk
                                 attempt_buffered_chunks.clear()
-                            yield item
+                            for out_chunk in _chunks_to_emit(item):
+                                yield out_chunk
                         else:
                             attempt_buffered_chunks.append(item)
                     if _stream_item_error_message(item):
@@ -7176,11 +7256,15 @@ class AIStudioDriver(BaseDriver):
 
                 attempt_error = _attempt_error_message(attempt_items)
                 hard_censored = False
-                if anti_censorship_enabled and (not attempt_stream_released):
+                if anti_censorship_enabled and (not attempt_answer_released):
                     hard_censored = await self._is_latest_assistant_turn_content_blocked(
                         timeout_ms=750
                     )
-                    if (not hard_censored) and bool(current_attempt_meta.get("hard_censorship_hint")):
+                    if (
+                        (not hard_censored)
+                        and (not attempt_stream_released)
+                        and bool(current_attempt_meta.get("hard_censorship_hint"))
+                    ):
                         hard_censored = True
 
                 if hard_censored:
@@ -7218,6 +7302,8 @@ class AIStudioDriver(BaseDriver):
                         break
 
                     continue_nudges_sent += 1
+                    pending_close_think_chunk = None
+                    needs_think_separator = client_thinking_open
                     retry_error = await _send_continue_nudge_attempt(continue_nudge)
                     if retry_error:
                         final_error_message = retry_error
@@ -7227,7 +7313,7 @@ class AIStudioDriver(BaseDriver):
 
                 half_response_detected = bool(
                     retry_half_responses_enabled
-                    and (not attempt_stream_released)
+                    and (not attempt_answer_released)
                     and (not attempt_error)
                     and bool(current_attempt_meta.get("emitted_thinking_text"))
                     and (not bool(current_attempt_meta.get("emitted_answer_text")))
@@ -7248,6 +7334,8 @@ class AIStudioDriver(BaseDriver):
                         break
 
                     half_response_retries += 1
+                    pending_close_think_chunk = None
+                    needs_think_separator = client_thinking_open
                     Logger.warning(
                         "Google AI Studio: half response detected (thinking without answer). "
                         f"Refreshing chat and retrying ({half_response_retries}/{self.MAX_HALF_RESPONSE_RETRIES})..."
@@ -7289,6 +7377,18 @@ class AIStudioDriver(BaseDriver):
                         self.clean_regen_message_cache_key,
                         self.clean_regen_state_cache_key,
                     )
+
+            if (
+                client_thinking_open
+                and (not self.abort_requested)
+                and not (abort_event and abort_event.is_set())
+            ):
+                yield (
+                    pending_close_think_chunk
+                    or make_openai_delta_sse(active_model_name, "</think>")
+                )
+                pending_close_think_chunk = None
+                client_thinking_open = False
 
             if terminal_stop_chunk and (not final_error_message):
                 yield terminal_stop_chunk
